@@ -23,6 +23,7 @@ The suite found three defects in the reference firmware and one in upstream QEMU
 - [Architecture](#architecture)
 - [The emulated hardware](#the-emulated-hardware)
 - [The test harness](#the-test-harness)
+- [Dashboard](#dashboard)
 - [What is tested](#what-is-tested)
 - [Findings](#findings)
 - [Running your own firmware](#running-your-own-firmware)
@@ -50,10 +51,11 @@ The model is also meant as a development target for new firmware. Every pin, reg
 |---|---|
 | ATmega328P peripherals in QEMU: GPIO, timers 0 to 2, ADC, EEPROM, watchdog, USART0 | Done |
 | li-charger board model: supply, MOSFET, diode, shunt, sense filters, simple battery | Done |
-| pytest harness and regression suite: 22 passed, 1 skipped, 3 expected failures | Done |
+| pytest harness and regression suite: 30 passed, 1 skipped, 3 expected failures | Done |
 | QEMU fix: the AVR CPU now resets on a system reset | Done, in the patch |
-| Expansion panel: buttons, potentiometers, aux LEDs, die temperature | In progress |
-| Web dashboard: live schematic, battery bay, knobs, charts, serial console, fault injection | In progress |
+| Expansion panel: buttons, potentiometers, aux LEDs, die temperature | Done |
+| Web dashboard: live schematic, battery bay, knobs, charts, serial console, fault injection | Done |
+| Firmware-agnostic safety test suite with a physics-only oracle | In progress |
 | Battery objects with electrical, thermal and protection models, plus a safety monitor | In progress |
 | Requirements specification for charger firmware | Drafting |
 | Parallel formal models in Lean or Z3 | Planned |
@@ -78,6 +80,7 @@ Other targets:
 |---|---|
 | `make qemu` | Clone, patch and build `qemu-system-avr` only |
 | `make firmware` | Fetch and build the reference firmware at a pinned commit |
+| `make dashboard` | Start the live web dashboard on http://127.0.0.1:8765/ |
 | `make patch` | Re-export `qemu-patches/` after editing `third_party/qemu` |
 | `make clean` | Remove `build/` |
 
@@ -139,6 +142,7 @@ Every parameter is a QOM property. Set it at start-up with `-global li-charger-b
 | Sense network | `divider-top`, `divider-bottom`, `a0-capacitance`, `a1-resistance`, `a1-capacitance`, `mcu-pullup`, `vcc` |
 | Battery | `battery-cells`, `battery-capacity` (Ah per cell), `battery-r0`, `battery-r1`, `battery-c1`, `battery-load-current`, `battery-ocv-offset` |
 | Faults (bool) | `battery-connected`, `output-short`, `gate-pullup-on` |
+| Expansion panel | `button0` to `button3` (pressed pulls PD2 to PD5 low), `pot0`, `pot1` (0 to 1 of Vcc on ADC2, ADC3), `mcu-temperature` (°C, on ADC8), `aux-led0` to `aux-led2` (read-only brightness of PB2, PB3, PB4) |
 | Observables | `time`, `gate-duty`, `gate-on-time`, `battery-soc`, `battery-ocv`, `battery-polarization`, `battery-voltage`, `battery-current`, `on-current`, `supply-current`, `charge`, `v1`, `v2`, `adc0-voltage`, `adc1-voltage`, `max-cell-voltage`, `max-current`, `led`, `led-toggles`, `led-history`, `gate-history` |
 
 `battery-soc` and `battery-ocv` are writable, so a test can set the battery's state. `charge`, `max-*` and `gate-on-time` reset when written. The two histories hold the last 128 changes as `t_ns:value`.
@@ -182,6 +186,24 @@ The `charger(...)` pytest fixture creates simulations. After every test it check
 
 On failure the fixture attaches the tail of the serial console to the report.
 
+## Dashboard
+
+```sh
+make dashboard        # then open http://127.0.0.1:8765/
+```
+
+A local web GUI on top of the harness. It runs one QEMU instance and shows the board live:
+
+- the power path, with current flow;
+- the battery bay;
+- the front panel, with buttons, knobs and LEDs;
+- the GPIO ports;
+- charts and the serial console.
+
+You can change the supply, swap or eject the battery, turn the knobs, inject faults, and pause, reset or speed up the emulation. It needs only the Python standard library and loads nothing from the internet. The server binds to loopback by default.
+
+Thermal and safety-monitor panels appear once the battery objects land in QEMU; until then they say so. See [`tools/dashboard/README.md`](tools/dashboard/README.md) for options and keyboard shortcuts.
+
 ## What is tested
 
 | File | Covers |
@@ -190,6 +212,7 @@ On failure the fixture attaches the tail of the serial console to the report.
 | `test_charging.py` | 1 A constant current, with the firmware's V1, V2 and I readings checked against the model; 100 mA safe charge below 2.8 V; a full CC/CV cycle ending at I_full, with the voltage bound and LED patterns; trickle charge after self-discharge; C_max termination; T_max termination (slow); a 4-cell pack; a pack with the wrong cell count is never charged. |
 | `test_faults.py` | Battery removed and reinserted; overvoltage; undervoltage; output short; open power path. Each checks that the MOSFET switches off within DELAY_ERROR + 100 ms and that the charger stays off. |
 | `test_cli.py` | EEPROM status; a setting survives a reset and is applied; out-of-range values are rejected without writing the EEPROM; V1 calibration; V2 calibration without current is rejected. |
+| `test_panel.py` | The expansion panel, through a small probe firmware (`tests/firmware/panel.c`): buttons reach PIND and survive a reset; potentiometers reach the ADC; die temperature on ADC8; aux LED brightness follows GPIO and PWM; li-charger leaves the aux LEDs dark. |
 
 ## Findings
 
@@ -257,8 +280,7 @@ These features are modelled but not yet exercised by any test: ADC interrupt and
   - Both share a lumped thermal model and an optional DW01-style protection circuit.
   - A passive safety monitor records every excursion from the cell's safe operating area: voltage, current, pulse current, temperature, heating rate, overcharge, pre-charge, float charge. Tests can then fail on unsafe handling by the firmware.
   - The monitor's checks export as a JSON spec, the basis for parallel models in Lean or Z3.
-- **Expansion panel:** four buttons on PD2 to PD5, potentiometers on ADC2 and ADC3, three dimmable LEDs on PB2 to PB4, and die temperature on ADC8. Firmware with a user interface or a thermistor can then be tested too.
-- **Dashboard:** a local web GUI on top of the harness. It has a live schematic with current flow, a battery bay, knobs and buttons, charts, the serial console and fault injection.
+- **Safety test suite:** firmware-agnostic integration tests that judge any charger firmware only by what happens to the cells. Includes wrong-pack, hot-swap, single-fault and hostile-configuration scenarios, deliberately unsafe firmwares that prove the tests catch them, and a requirement traceability report.
 - **Requirements specification** for charger firmware, derived from the model. It covers safety (IEC 62368-1 Annex M, IEC 62133-2, IEC 60730-1 class B), cybersecurity (EU CRA, ETSI EN 303 645), energy and usability. Each requirement is mapped to a test in this suite.
 
 ## Repository layout
@@ -269,6 +291,8 @@ These features are modelled but not yet exercised by any test: ADC interrupt and
 | `scripts/` | `build-qemu.sh`, `build-firmware.sh` (pinned firmware commit) and `export-qemu-patch.sh` |
 | `tests/licharger/` | The harness: `LiChargerSim`, the EEPROM image builder and a minimal QMP client |
 | `tests/test_*.py` | The regression suite |
+| `tests/firmware/` | Probe firmware for the expansion panel tests |
+| `tools/dashboard/` | The web dashboard: `server.py` and a static frontend |
 | `docs/architecture.html` | Hardware reference: modules, signal chain, pin and memory maps, setup |
 | `third_party/` | QEMU and firmware checkouts, created by the scripts and not tracked |
 | `build/` | Firmware build output, not tracked |

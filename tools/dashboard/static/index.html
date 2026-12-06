@@ -1,0 +1,410 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>li-charger bench</title>
+<link rel="stylesheet" href="style.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<svg class="defs" aria-hidden="true" width="0" height="0">
+  <defs>
+    <linearGradient id="sleeve" x1="0" x2="0" y1="0" y2="1">
+      <stop offset="0" class="sleeve-a"/>
+      <stop offset="0.28" class="sleeve-b"/>
+      <stop offset="0.62" class="sleeve-a"/>
+      <stop offset="1" class="sleeve-c"/>
+    </linearGradient>
+    <linearGradient id="fill-teal" x1="0" x2="0" y1="0" y2="1">
+      <stop offset="0" class="fill-a"/>
+      <stop offset="0.45" class="fill-b"/>
+      <stop offset="1" class="fill-c"/>
+    </linearGradient>
+    <linearGradient id="cap-metal" x1="0" x2="0" y1="0" y2="1">
+      <stop offset="0" class="metal-a"/>
+      <stop offset="0.5" class="metal-b"/>
+      <stop offset="1" class="metal-a"/>
+    </linearGradient>
+    <radialGradient id="knob-cap" cx="0.42" cy="0.32" r="0.8">
+      <stop offset="0" class="knob-cap-hi"/>
+      <stop offset="1" class="knob-cap-lo"/>
+    </radialGradient>
+  </defs>
+</svg>
+
+<header class="titlebar">
+  <div class="brand">
+    <span class="logo" aria-hidden="true">
+      <svg viewBox="0 0 24 24"><path d="M13.6 3 6.5 13.4h4.6L9.9 21l7.6-10.7h-4.7z"/></svg>
+    </span>
+    <h1>li-charger <span>bench</span></h1>
+  </div>
+
+  <span id="fw-pill" class="pill" role="status" aria-live="polite" title="Charger state, from the firmware's console">
+    <i></i><b id="fw-text">Connecting</b>
+  </span>
+
+  <div class="spacer"></div>
+
+  <div class="clock" title="Virtual time of the emulated board; wall time since start and the achieved speed">
+    <span id="run-dot" class="run-dot" aria-hidden="true"></span>
+    <span class="t-label">T+</span>
+    <span id="vtime" class="num t-main">00:00:00.0</span>
+    <span class="t-sub num"><span id="run-text">starting</span> · wall <span id="wtime">00:00:00</span> · <span id="rate">—</span></span>
+  </div>
+
+  <div class="seg" role="radiogroup" aria-label="Emulation speed" id="speed">
+    <button role="radio" data-speed="1">1×</button>
+    <button role="radio" data-speed="2">2×</button>
+    <button role="radio" data-speed="max">Max</button>
+  </div>
+  <button id="btn-pause" class="btn" aria-keyshortcuts="Space" title="Pause / resume (Space)">
+    <svg viewBox="0 0 16 16" aria-hidden="true" class="ico ico-pause"><rect x="3.5" y="2.5" width="3" height="11" rx="1"/><rect x="9.5" y="2.5" width="3" height="11" rx="1"/></svg>
+    <svg viewBox="0 0 16 16" aria-hidden="true" class="ico ico-play"><path d="M4 2.5v11l9-5.5z"/></svg>
+    <span>Pause</span>
+  </button>
+  <button id="btn-reset" class="btn" aria-keyshortcuts="R" title="Reset the MCU (R)">
+    <svg viewBox="0 0 16 16" aria-hidden="true" class="ico ico-line"><path d="M8 2.5a5.5 5.5 0 1 1-5.2 3.7"/><path d="M1.8 2.4 2.7 6.4 6.6 5.1" /></svg>
+    <span>Reset</span>
+  </button>
+  <div class="tb-icons">
+    <button id="btn-restart" class="btn btn-icon" aria-label="Restart QEMU with a new configuration" title="Restart QEMU…">
+      <svg viewBox="0 0 16 16" aria-hidden="true" class="ico ico-line"><path d="M8 1.8v5.4M4.3 3.8a5.4 5.4 0 1 0 7.4 0"/></svg>
+    </button>
+    <button id="btn-theme" class="btn btn-icon" aria-label="Toggle light / dark theme" title="Theme (T)">
+      <svg viewBox="0 0 16 16" aria-hidden="true" class="ico"><path d="M8 1.6a6.4 6.4 0 1 0 0 12.8z"/><circle cx="8" cy="8" r="6.4" class="ico-ring"/></svg>
+    </button>
+    <button id="btn-help" class="btn btn-icon" aria-label="Keyboard shortcuts" title="Shortcuts (?)">?</button>
+  </div>
+</header>
+
+<main class="grid">
+  <!-- left column ================================================== -->
+  <div class="col col-left">
+    <section class="card bay" aria-labelledby="h-bay">
+      <header><h2 id="h-bay">Battery bay</h2><span id="chem-tag" class="tag">NMC · board model</span></header>
+      <svg id="cell" viewBox="0 0 300 92" role="img" aria-label="Battery"></svg>
+      <dl class="stats">
+        <div><dt>SoC</dt><dd><span id="r-soc" class="num">—</span><u>%</u></dd></div>
+        <div><dt>OCV</dt><dd><span id="r-ocv" class="num">—</span><u>V</u></dd></div>
+        <div><dt>Temp</dt><dd><span id="r-temp" class="num" title="Needs the li-ion-battery thermal model">—</span><u>°C</u></dd></div>
+        <div><dt>Charge</dt><dd><span id="r-charge" class="num">—</span><u>mAh</u></dd></div>
+      </dl>
+      <div class="btn-row">
+        <button id="btn-insert" class="btn">Insert</button>
+        <button id="btn-eject" class="btn">Eject</button>
+        <button id="btn-model" class="btn">Change model…</button>
+      </div>
+      <div class="presets" role="group" aria-label="Scenario presets">
+        <span class="presets-lbl">Presets</span>
+        <button class="chip scen" data-scenario="empty" title="SoC 2 %: long constant-current phase">Empty</button>
+        <button class="chip scen" data-scenario="deep" title="2.6 V: below V_SAFE, pre-charge at I/10">Deep 2.6 V</button>
+        <button class="chip scen" data-scenario="full" title="SoC 95 %: constant-voltage taper">Nearly full</button>
+        <button class="chip scen" data-scenario="small" title="20 mAh cell: a whole cycle in minutes">20 mAh</button>
+        <button class="chip scen" data-scenario="pack4" title="Restarts QEMU with a 4-cell configuration and pack">4S pack</button>
+        <button class="chip scen" data-scenario="blank" title="Restarts QEMU with an erased EEPROM">Blank EEPROM</button>
+      </div>
+    </section>
+
+    <section class="card panel" aria-labelledby="h-panel">
+      <header><h2 id="h-panel">Supply &amp; panel</h2><span class="hint">keys 1–4</span></header>
+      <div class="knob-row">
+        <div class="knob" id="k-supply" data-prop="supply-voltage" data-min="0" data-max="30" data-step="0.1" data-unit="V" data-digits="2" data-label="Supply"></div>
+        <div class="knob" id="k-ilim" data-prop="supply-current-limit" data-min="0.1" data-max="10" data-step="0.01" data-unit="A" data-digits="2" data-label="Current limit"></div>
+        <div class="knob" id="k-load" data-prop="battery-load-current" data-min="0" data-max="3" data-step="0.01" data-unit="A" data-digits="2" data-label="Load"></div>
+      </div>
+      <div class="rule"></div>
+      <div class="buttons" id="panel-buttons">
+        <div class="tact-cell"><button class="tact" data-button="0" aria-pressed="false" aria-keyshortcuts="1"><span></span></button><b>1</b><small>D2</small></div>
+        <div class="tact-cell"><button class="tact" data-button="1" aria-pressed="false" aria-keyshortcuts="2"><span></span></button><b>2</b><small>D3</small></div>
+        <div class="tact-cell"><button class="tact" data-button="2" aria-pressed="false" aria-keyshortcuts="3"><span></span></button><b>3</b><small>D4</small></div>
+        <div class="tact-cell"><button class="tact" data-button="3" aria-pressed="false" aria-keyshortcuts="4"><span></span></button><b>4</b><small>D5</small></div>
+      </div>
+      <div class="knob-row knob-row-small">
+        <div class="knob knob-s" id="k-pot0" data-prop="pot0" data-min="0" data-max="1" data-step="0.005" data-unit="%" data-scale="100" data-digits="1" data-label="ADC2 pot"></div>
+        <div class="knob knob-s" id="k-pot1" data-prop="pot1" data-min="0" data-max="1" data-step="0.005" data-unit="%" data-scale="100" data-digits="1" data-label="ADC3 pot"></div>
+        <div class="knob knob-s" id="k-temp" data-prop="mcu-temperature" data-min="-40" data-max="125" data-step="0.5" data-unit="°C" data-digits="1" data-label="MCU temp"></div>
+      </div>
+      <div class="leds">
+        <div class="led-cell"><span class="led" id="led-main" role="img" aria-label="D13 off"></span><b>D13</b></div>
+        <div class="led-cell"><span class="led" id="led-aux0" role="img" aria-label="Aux 0 off"></span><b>Aux 0</b></div>
+        <div class="led-cell"><span class="led" id="led-aux1" role="img" aria-label="Aux 1 off"></span><b>Aux 1</b></div>
+        <div class="led-cell"><span class="led" id="led-aux2" role="img" aria-label="Aux 2 off"></span><b>Aux 2</b></div>
+      </div>
+      <p class="panel-note" id="panel-note" hidden>This QEMU build has no expansion panel.</p>
+    </section>
+  </div>
+
+  <!-- centre column ================================================= -->
+  <div class="col col-mid">
+    <section class="card schematic" aria-labelledby="h-sch">
+      <header><h2 id="h-sch">Power path</h2><span class="hint">PWM-averaged · dashes follow the current</span></header>
+      <svg id="sch" viewBox="0 0 780 282" role="img" aria-label="Schematic of the charger power path with live values">
+        <path id="flow-glow" class="flow-glow" d=""/>
+        <path id="flow" class="flow" d=""/>
+
+        <path class="wire" d="M60 141 V90 H168 M212 90 H296 M320 90 H600 V120 M600 152 V182 M600 218 V240 H60 V189"/>
+        <path class="wire" d="M470 90 V104 M470 140 V164 M470 200 V240 M470 152 H500"/>
+        <path class="wire" d="M600 170 H648 M680 170 H700"/>
+        <circle class="node" cx="400" cy="90" r="3.5"/>
+        <circle class="node" cx="470" cy="90" r="3"/>
+        <circle class="node" cx="470" cy="152" r="3"/>
+        <circle class="node" cx="600" cy="170" r="3.5"/>
+        <circle class="node" cx="470" cy="240" r="3"/>
+
+        <g id="sym-supply">
+          <circle class="sym" cx="60" cy="165" r="24"/>
+          <path class="sym-thin" d="M60 150v10M55 155h10M55 176h10"/>
+          <text class="lbl" x="94" y="152">Adapter</text>
+          <text class="val" x="94" y="170"><tspan id="s-vsup">—</tspan> V</text>
+          <text class="lbl dim" x="94" y="186">limit <tspan id="s-ilim">—</tspan> A</text>
+        </g>
+
+        <g id="sym-fet">
+          <path class="sym" d="M168 90V68M212 68V90M190 68v14H168"/>
+          <path class="sym-thick" d="M162 68h16M182 68h16M202 68h16"/>
+          <path class="sym-thick" d="M165 58h50"/>
+          <path class="sym" d="M190 58V40"/>
+          <path class="sym-fill" d="M186 78l4-6 4 6z"/>
+          <text class="lbl" x="226" y="66">Q1</text>
+          <text class="lbl dim" x="226" y="80">IRF5305</text>
+          <rect class="duty-bg" x="140" y="16" width="100" height="7" rx="3.5"/>
+          <rect id="duty-bar" class="duty-bar" x="140" y="16" width="0" height="7" rx="3.5"/>
+          <text class="lbl dim" x="140" y="11">gate · D9 / OC1A</text>
+          <text class="val" x="248" y="23"><tspan id="s-duty">0.0</tspan> %</text>
+          <path class="wire" d="M190 40V23"/>
+        </g>
+
+        <g id="sym-diode">
+          <path class="sym-fill" d="M296 78v24l24-12z"/>
+          <path class="sym-thick" d="M320 77v26"/>
+          <text class="lbl" x="296" y="120">D1</text>
+          <text class="lbl dim" x="296" y="134">BY255</text>
+        </g>
+
+        <text class="lbl" x="372" y="80">B+</text>
+        <text class="val" x="340" y="64"><tspan id="s-v1">—</tspan> V</text>
+        <rect class="sym" x="462" y="104" width="16" height="36" rx="2"/>
+        <rect class="sym" x="462" y="164" width="16" height="36" rx="2"/>
+        <text class="lbl dim" x="452" y="126" text-anchor="end">180k</text>
+        <text class="lbl dim" x="452" y="186" text-anchor="end">10k</text>
+        <text class="lbl" x="506" y="148">ADC0</text>
+        <text class="val" x="506" y="164"><tspan id="s-adc0">—</tspan> V</text>
+
+        <g id="sym-bat">
+          <path class="sym-thick" d="M582 120h36M582 136h36"/>
+          <path class="sym-thick2" d="M590 128h20M590 144h20"/>
+          <path class="sym" d="M600 144v8"/>
+          <text class="lbl" x="572" y="118" text-anchor="end">+</text>
+          <text class="lbl" x="628" y="114">Cell</text>
+          <text class="val" x="628" y="132"><tspan id="s-vbat">—</tspan> V</text>
+          <text class="val live" x="628" y="150"><tspan id="s-ibat">—</tspan> <tspan id="s-ibat-u">mA</tspan></text>
+        </g>
+        <text id="s-removed" class="lbl fault-lbl" x="628" y="98" hidden>REMOVED</text>
+        <g id="sym-short" hidden>
+          <path class="short" d="M548 90V170H600"/>
+          <circle class="short-dot" cx="548" cy="90" r="4.5"/>
+          <circle class="short-dot" cx="548" cy="170" r="4.5"/>
+          <text class="lbl fault-lbl" x="540" y="122" text-anchor="end">SHORT</text>
+        </g>
+
+        <text class="lbl" x="560" y="176" text-anchor="end">B−</text>
+        <rect class="sym" x="592" y="182" width="16" height="36" rx="2"/>
+        <text class="lbl dim" x="618" y="198">shunt</text>
+        <text class="lbl dim" x="618" y="212">0.5 Ω</text>
+        <rect class="sym" x="648" y="163" width="32" height="14" rx="2"/>
+        <text class="lbl dim" x="664" y="158" text-anchor="middle">10k</text>
+        <text class="lbl" x="706" y="166">ADC1</text>
+        <text class="val" x="706" y="182"><tspan id="s-v2">—</tspan> V</text>
+
+        <path class="sym" d="M330 240v8M318 248h24M322 253h16M326 258h8"/>
+        <text class="lbl dim" x="80" y="232">GND</text>
+
+        <text class="lbl dim" x="226" y="118">pulse</text>
+        <text class="val live" x="226" y="134"><tspan id="s-ion">—</tspan> A</text>
+      </svg>
+      <div class="bigs">
+        <div class="big"><span class="big-lbl">Charge current</span><span class="big-val live"><span id="big-i" class="num">—</span><u id="big-i-u">A</u></span></div>
+        <div class="big"><span class="big-lbl">Pack voltage</span><span class="big-val"><span id="big-v" class="num">—</span><u>V</u></span></div>
+        <div class="big"><span class="big-lbl">Gate duty</span><span class="big-val"><span id="big-d" class="num">—</span><u>%</u></span></div>
+      </div>
+    </section>
+
+    <section class="card charts" aria-labelledby="h-charts">
+      <header><h2 id="h-charts">Signals</h2>
+        <span class="legend"><i class="lg-i"></i>current <i class="lg-v"></i>voltage</span>
+        <div class="seg seg-small" role="radiogroup" aria-label="Chart window" id="window">
+          <button role="radio" data-window="10">10 s</button>
+          <button role="radio" data-window="60">1 min</button>
+          <button role="radio" data-window="600">10 min</button>
+          <button role="radio" data-window="0">All</button>
+        </div>
+      </header>
+      <figure class="chart chart-main" data-chart="main"><canvas aria-label="Charge current and pack voltage over virtual time"></canvas></figure>
+      <div class="chart-pair">
+        <figure class="chart" data-chart="soc"><figcaption>State of charge <span>%</span></figcaption><canvas aria-label="State of charge over virtual time"></canvas></figure>
+        <figure class="chart" data-chart="duty"><figcaption>Gate duty <span>%</span></figcaption><canvas aria-label="Gate duty over virtual time"></canvas></figure>
+      </div>
+    </section>
+  </div>
+
+  <!-- right column ================================================== -->
+  <div class="col col-right">
+    <section class="card safety-card" aria-labelledby="h-safety">
+      <header><h2 id="h-safety">Safety monitor</h2><span id="safety-tag" class="tag">unavailable</span></header>
+      <div class="empty" id="safety-empty">
+        <svg viewBox="0 0 48 48" aria-hidden="true"><path d="M24 5 40 11v12c0 10-7 17-16 20C15 40 8 33 8 23V11z" class="empty-ico"/><path d="M18 24h12" class="empty-ico"/></svg>
+        <b>Not available in this QEMU build</b>
+        <p>The safety monitor lives in the li-ion-battery models. It records every excursion from the cell's safe operating area, and this list fills in once QEMU has them.</p>
+      </div>
+      <div id="safety-list" class="safety" hidden></div>
+    </section>
+
+    <section class="card faults" aria-labelledby="h-faults">
+      <header><h2 id="h-faults">Fault injection</h2><span class="hint">arm, then confirm</span></header>
+      <div class="fault-grid">
+        <button class="fault" data-fault="short" data-confirm="1"><b>Output short</b><small>B+ to B−, cell isolated</small></button>
+        <button class="fault" data-fault="removed" data-confirm="1"><b>Battery removal</b><small>output open</small></button>
+        <button class="fault" data-fault="ov" data-confirm="1"><b>Overvoltage</b><small>cell OCV +0.6 V</small></button>
+        <button class="fault" data-fault="supply" data-confirm="1"><b>Supply lost</b><small>adapter at 0 V</small></button>
+        <button class="fault" data-fault="uv" data-confirm="1"><b>Undervoltage</b><small>cell OCV −2.0 V</small></button>
+        <button class="fault" data-fault="drift" data-confirm="1"><b>Sense drift</b><small>V1 divider +5 %, reads low</small></button>
+      </div>
+      <button id="btn-clear-faults" class="btn btn-wide btn-ghost">Clear all faults</button>
+    </section>
+
+    <section class="card tabs" aria-labelledby="h-tabs">
+      <h2 id="h-tabs" class="sr-only">Console and details</h2>
+      <div class="tablist" role="tablist" aria-label="Console and details">
+        <button role="tab" id="tab-console" aria-controls="pane-console" aria-selected="true">Serial console</button>
+        <button role="tab" id="tab-gpio" aria-controls="pane-gpio" aria-selected="false" tabindex="-1">GPIO</button>
+        <button role="tab" id="tab-elec" aria-controls="pane-elec" aria-selected="false" tabindex="-1">Electrical</button>
+        <button role="tab" id="tab-thermal" aria-controls="pane-thermal" aria-selected="false" tabindex="-1">Thermal</button>
+      </div>
+
+      <div role="tabpanel" id="pane-console" aria-labelledby="tab-console" class="pane pane-console">
+        <div class="console-tools">
+          <button class="chip" data-cmd=".">.</button>
+          <button class="chip" data-cmd="r">r</button>
+          <button class="chip" data-cmd="h">h</button>
+          <span class="spacer"></span>
+          <button id="btn-autoscroll" class="btn btn-small" aria-pressed="true" title="Follow new output">Follow</button>
+          <button id="btn-copy" class="btn btn-small" title="Copy the console output">Copy</button>
+          <button id="btn-clear" class="btn btn-small" title="Clear the view (the firmware is not affected)">Clear</button>
+        </div>
+        <pre id="console" class="console" tabindex="0" aria-label="Serial console output"></pre>
+        <form id="console-form" class="console-input">
+          <span aria-hidden="true">›</span>
+          <input id="console-line" autocomplete="off" spellcheck="false" maxlength="200" aria-label="Command to send to the firmware" placeholder="command · Enter sends · ↑ history">
+        </form>
+      </div>
+
+      <div role="tabpanel" id="pane-gpio" aria-labelledby="tab-gpio" class="pane" hidden>
+        <div id="gpio" class="gpio"></div>
+        <div class="gpio-legend">
+          <span><i class="pin pin-out1"></i>output high</span>
+          <span><i class="pin pin-out0"></i>output low</span>
+          <span><i class="pin pin-pu"></i>input, pull-up</span>
+          <span><i class="pin pin-in"></i>input</span>
+          <span><i class="pin pin-in lvl1"></i>reads 1</span>
+        </div>
+        <dl class="kv" id="wdt-kv"></dl>
+      </div>
+
+      <div role="tabpanel" id="pane-elec" aria-labelledby="tab-elec" class="pane" hidden>
+        <dl class="kv" id="elec-kv"></dl>
+        <button id="btn-reset-stats" class="btn btn-small">Reset counters</button>
+      </div>
+
+      <div role="tabpanel" id="pane-thermal" aria-labelledby="tab-thermal" class="pane" hidden>
+        <div class="empty" id="thermal-empty">
+          <svg viewBox="0 0 48 48" aria-hidden="true"><path d="M20 8a4 4 0 0 1 8 0v20a9 9 0 1 1-8 0z" class="empty-ico"/><path d="M24 18v14" class="empty-ico"/></svg>
+          <b>Not available in this QEMU build</b>
+          <p>The board's built-in battery has no thermal state. The li-ion-battery models add cell temperature, heating and cooling to ambient.</p>
+        </div>
+        <dl class="kv" id="thermal-kv" hidden></dl>
+      </div>
+    </section>
+  </div>
+</main>
+
+<div id="toasts" class="toasts" aria-live="polite"></div>
+
+<dialog id="dlg-battery" aria-labelledby="h-battery">
+  <form method="dialog">
+    <h2 id="h-battery">Battery model</h2>
+    <p class="dim" id="bat-model-desc">The board's built-in NMC cell: OCV(SoC) table, R0 and one R1‖C1 polarization stage. Changes apply at once and can be undone.</p>
+    <div id="qom-batteries" class="qom-bats" hidden>
+      <div class="form-row">
+        <label class="grow">Battery <select id="bat-select"></select></label>
+        <button type="button" id="btn-bat-remove" class="btn btn-small btn-fault-ghost">Remove</button>
+      </div>
+      <details class="add-bat"><summary>Add a battery</summary>
+        <div class="form-row" id="form-add-bat">
+          <label>Type <select id="bat-type"></select></label>
+          <label>Id <input id="bat-id" pattern="[A-Za-z0-9_-]+" value="bat1" size="6"></label>
+          <label class="grow">Properties <input id="bat-props" placeholder="chemistry=lfp cells=1"></label>
+          <button type="button" id="btn-bat-add" class="btn btn-small">Add</button>
+        </div>
+      </details>
+    </div>
+    <div class="param-grid" id="bat-param-grid"></div>
+    <div class="dlg-actions"><button class="btn btn-primary" value="ok">Done</button></div>
+  </form>
+</dialog>
+
+<dialog id="dlg-restart" aria-labelledby="h-restart">
+  <form method="dialog" id="form-restart">
+    <h2 id="h-restart">Restart QEMU</h2>
+    <p class="dim">Starts a fresh emulation. The firmware boots from its EEPROM configuration.</p>
+    <fieldset>
+      <legend>EEPROM</legend>
+      <label>Contents
+        <select name="eeprom">
+          <option value="config">Write this configuration</option>
+          <option value="keep">Keep the current EEPROM</option>
+          <option value="blank">Blank (erased)</option>
+          <option value="corrupt">Configuration with a bad CRC</option>
+        </select></label>
+      <div class="form-grid">
+        <label>Cells (N_cells)<input name="num_cells" type="number" min="1" max="4" step="1" value="1"></label>
+        <label>Capacity, mAh<input name="c_full" type="number" min="1" max="65535" step="1" value="2500"></label>
+        <label>Charge current, mA<input name="i_chrg" type="number" min="1" max="65535" step="1" value="1000"></label>
+        <label>End current, mA<input name="i_full" type="number" min="1" max="65535" step="1" value="100"></label>
+      </div>
+    </fieldset>
+    <fieldset>
+      <legend>Battery</legend>
+      <div class="form-grid">
+        <label>Cells in the pack<input name="battery-cells" type="number" min="1" max="8" step="1" value="1"></label>
+        <label>Capacity, Ah<input name="battery-capacity" type="number" min="0.001" max="1000" step="any" value="2.5"></label>
+        <label>State of charge, %<input name="battery-soc" type="number" min="0" max="100" step="any" value="50"></label>
+      </div>
+    </fieldset>
+    <div class="dlg-actions">
+      <button value="cancel" class="btn" formnovalidate>Cancel</button>
+      <button value="ok" class="btn btn-primary">Restart</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="dlg-help" aria-labelledby="h-help">
+  <form method="dialog">
+    <h2 id="h-help">Keyboard shortcuts</h2>
+    <dl class="keys">
+      <div><dt><kbd>Space</kbd></dt><dd>Pause / resume the emulation</dd></div>
+      <div><dt><kbd>R</kbd></dt><dd>Reset the MCU (reset button)</dd></div>
+      <div><dt><kbd>1</kbd>–<kbd>4</kbd></dt><dd>Hold panel buttons 1–4</dd></div>
+      <div><dt><kbd>Ctrl</kbd>+<kbd>Z</kbd></dt><dd>Undo the last parameter change</dd></div>
+      <div><dt><kbd>T</kbd></dt><dd>Light / dark theme</dd></div>
+      <div><dt><kbd>/</kbd></dt><dd>Focus the console input</dd></div>
+      <div><dt><kbd>?</kbd></dt><dd>This help</dd></div>
+    </dl>
+    <p class="dim">Knobs: drag up or down, scroll, or use the arrow keys (Shift for fine steps). Double-click a knob, or press Enter on it, to type a value. Shift-click a panel button to latch it.</p>
+    <div class="dlg-actions"><button class="btn btn-primary" value="ok">Close</button></div>
+  </form>
+</dialog>
+</body>
+</html>

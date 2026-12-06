@@ -25,46 +25,46 @@ Mock hardware for regression testing the li-charger firmware
 
 ---
  hw/adc/Kconfig                 |   3 +
- hw/adc/avr_adc.c               | 493 ++++++++++++++++++++++++
+ hw/adc/avr_adc.c               | 493 ++++++++++++++++++++
  hw/adc/meson.build             |   1 +
  hw/adc/trace-events            |   5 +
  hw/avr/Kconfig                 |  13 +-
- hw/avr/atmega.c                | 141 +++++--
+ hw/avr/atmega.c                | 141 ++++--
  hw/avr/atmega.h                |  13 +-
- hw/avr/li_charger.c            | 131 +++++++
- hw/avr/li_charger_board.c      | 851 ++++++++++++++++++++++++++++++++++++++++
- hw/avr/li_charger_board.h      | 104 +++++
+ hw/avr/li_charger.c            | 182 ++++++++
+ hw/avr/li_charger_board.c      | 997 +++++++++++++++++++++++++++++++++++++++++
+ hw/avr/li_charger_board.h      | 128 ++++++
  hw/avr/meson.build             |   1 +
- hw/char/avr_usart.c            | 120 +++++-
+ hw/char/avr_usart.c            | 120 ++++-
  hw/gpio/Kconfig                |   3 +
- hw/gpio/avr_gpio.c             | 216 +++++++++++
+ hw/gpio/avr_gpio.c             | 216 +++++++++
  hw/gpio/meson.build            |   1 +
  hw/gpio/trace-events           |   4 +
  hw/nvram/Kconfig               |   3 +
- hw/nvram/avr_eeprom.c          | 349 +++++++++++++++++
+ hw/nvram/avr_eeprom.c          | 349 +++++++++++++++
  hw/nvram/meson.build           |   1 +
  hw/nvram/trace-events          |   5 +
  hw/timer/Kconfig               |   2 +-
- hw/timer/avr_timer.c           | 852 +++++++++++++++++++++++++++++++++++++++++
- hw/timer/avr_timer16.c         | 620 ------------------------------
+ hw/timer/avr_timer.c           | 852 +++++++++++++++++++++++++++++++++++
+ hw/timer/avr_timer16.c         | 620 -------------------------
  hw/timer/meson.build           |   2 +-
  hw/timer/trace-events          |  16 +-
  hw/watchdog/Kconfig            |   3 +
- hw/watchdog/avr_wdt.c          | 340 ++++++++++++++++
+ hw/watchdog/avr_wdt.c          | 340 ++++++++++++++
  hw/watchdog/meson.build        |   1 +
  hw/watchdog/trace-events       |   6 +
- include/hw/adc/avr_adc.h       |  70 ++++
+ include/hw/adc/avr_adc.h       |  70 +++
  include/hw/char/avr_usart.h    |  15 +
  include/hw/gpio/avr_gpio.h     |  57 +++
  include/hw/nvram/avr_eeprom.h  |  50 +++
- include/hw/timer/avr_timer.h   |  93 +++++
- include/hw/timer/avr_timer16.h |  93 -----
- include/hw/watchdog/avr_wdt.h  |  43 +++
+ include/hw/timer/avr_timer.h   |  93 ++++
+ include/hw/timer/avr_timer16.h |  93 ----
+ include/hw/watchdog/avr_wdt.h  |  43 ++
  target/avr/cpu.c               |   6 +
  target/avr/cpu.h               |  12 +
  target/avr/helper.c            |  14 +-
  target/avr/translate.c         |   2 +
- 40 files changed, 3986 insertions(+), 769 deletions(-)
+ 40 files changed, 4207 insertions(+), 769 deletions(-)
 
 diff --git a/hw/adc/Kconfig b/hw/adc/Kconfig
 index 25d2229..9803482 100644
@@ -930,10 +930,10 @@ index 9ac4678..2990742 100644
  
 diff --git a/hw/avr/li_charger.c b/hw/avr/li_charger.c
 new file mode 100644
-index 0000000..f9c958b
+index 0000000..c40d9f7
 --- /dev/null
 +++ b/hw/avr/li_charger.c
-@@ -0,0 +1,131 @@
+@@ -0,0 +1,182 @@
 +/*
 + * microfarad-de "li-charger" machine
 + *
@@ -948,6 +948,14 @@ index 0000000..f9c958b
 + *   A0  / PC0 / ADC0  <- B+ via 180k/10k divider, 100 nF
 + *   A1  / PC1 / ADC1  <- B- (shunt) via 10k, 100 nF
 + *   TXD / RXD         <- USART0 (-serial), CLI at 115200 baud
++ *
++ * Expansion panel (not on the li-charger PCB, for firmware with a UI):
++ *   D2..D5 / PD2..PD5 <- push buttons button0..3 to GND, panel pull-ups
++ *   A2, A3 / ADC2,3   <- potentiometers pot0, pot1 (wiper, 0..Vcc)
++ *   D10 / PB2 / OC1B  -> aux-led0
++ *   D11 / PB3 / OC2A  -> aux-led1
++ *   D12 / PB4         -> aux-led2
++ *   ADC8              <- internal temperature sensor (mcu-temperature)
 + *
 + * The board model is /machine/charger; its QOM properties configure the
 + * supply and battery and inject faults (see li_charger_board.c).  The
@@ -978,6 +986,21 @@ index 0000000..f9c958b
 +#define LED_PORT    1   /* PORTB */
 +#define LED_PIN     5   /* D13 = PB5 */
 +#define ADC_PORT    2   /* PORTC: A0 = PC0, A1 = PC1 */
++/* Expansion panel */
++#define BUTTON_PORT 3   /* PORTD */
++#define BUTTON_PIN0 2   /* D2..D5 = PD2..PD5 */
++#define AUX_PORT    1   /* PORTB */
++#define AUX_PIN0    2   /* D10..D12 = PB2..PB4 */
++
++/* Output compare channel behind each auxiliary LED pin, if any */
++static const struct {
++    int timer;          /* -1: plain GPIO */
++    uint8_t channel;
++} aux_led_oc[LI_CHARGER_AUX_LEDS] = {
++    { 1, 1 },           /* PB2 = OC1B */
++    { 2, 0 },           /* PB3 = OC2A */
++    { -1, 0 },          /* PB4 */
++};
 +
 +struct LiChargerMachineState {
 +    /*< private >*/
@@ -994,7 +1017,7 @@ index 0000000..f9c958b
 +{
 +    LiChargerMachineState *lcm = LI_CHARGER_MACHINE(machine);
 +    AtmegaMcuState *mcu = &lcm->mcu;
-+    DeviceState *board, *portb, *portc;
++    DeviceState *board, *portb, *portc, *portd;
 +
 +    object_initialize_child(OBJECT(machine), "mcu", mcu, TYPE_ATMEGA328_MCU);
 +    object_property_set_uint(OBJECT(mcu), "xtal-frequency-hz",
@@ -1003,6 +1026,7 @@ index 0000000..f9c958b
 +
 +    portb = DEVICE(&mcu->gpio[GATE_PORT]);
 +    portc = DEVICE(&mcu->gpio[ADC_PORT]);
++    portd = DEVICE(&mcu->gpio[BUTTON_PORT]);
 +
 +    object_initialize_child(OBJECT(machine), "charger", &lcm->board,
 +                            TYPE_LI_CHARGER_BOARD);
@@ -1010,6 +1034,17 @@ index 0000000..f9c958b
 +    object_property_set_link(OBJECT(board), "pwm-timer",
 +                             OBJECT(&mcu->timer[GATE_TIMER]), &error_abort);
 +    qdev_prop_set_uint8(board, "pwm-channel", GATE_OC);
++    for (int i = 0; i < LI_CHARGER_AUX_LEDS; i++) {
++        g_autofree char *link = g_strdup_printf("aux-led%d-timer", i);
++        g_autofree char *chan = g_strdup_printf("aux-led%d-channel", i);
++
++        if (aux_led_oc[i].timer >= 0) {
++            object_property_set_link(OBJECT(board), link,
++                                     OBJECT(&mcu->timer[aux_led_oc[i].timer]),
++                                     &error_abort);
++            qdev_prop_set_uint8(board, chan, aux_led_oc[i].channel);
++        }
++    }
 +    qdev_realize(board, NULL, &error_fatal);
 +
 +    /* Gate drive: D9 level, pull-up and direction; OC1A via the notifier */
@@ -1031,6 +1066,22 @@ index 0000000..f9c958b
 +    }
 +    avr_adc_set_input_source(&mcu->adc, li_charger_board_adc_input,
 +                             &lcm->board);
++
++    /* Expansion panel */
++    for (int i = 0; i < LI_CHARGER_BUTTONS; i++) {
++        qdev_connect_gpio_out_named(board, "button", i,
++                                    qdev_get_gpio_in(portd, BUTTON_PIN0 + i));
++    }
++    for (int i = 0; i < LI_CHARGER_AUX_LEDS; i++) {
++        DeviceState *port = DEVICE(&mcu->gpio[AUX_PORT]);
++
++        qdev_connect_gpio_out(port, AUX_PIN0 + i,
++                              qdev_get_gpio_in_named(board, "aux-led-out", i));
++        qdev_connect_gpio_out_named(port, "oe", AUX_PIN0 + i,
++                                    qdev_get_gpio_in_named(board,
++                                                           "aux-led-oe", i));
++    }
++    li_charger_board_drive_inputs(&lcm->board);
 +
 +    if (machine->firmware) {
 +        if (!avr_load_firmware(&mcu->cpu, machine, &mcu->flash,
@@ -1067,10 +1118,10 @@ index 0000000..f9c958b
 +DEFINE_TYPES(li_charger_machine_types)
 diff --git a/hw/avr/li_charger_board.c b/hw/avr/li_charger_board.c
 new file mode 100644
-index 0000000..7f8799b
+index 0000000..3285787
 --- /dev/null
 +++ b/hw/avr/li_charger_board.c
-@@ -0,0 +1,851 @@
+@@ -0,0 +1,997 @@
 +/*
 + * microfarad-de "li-charger" board model
 + *
@@ -1114,6 +1165,12 @@ index 0000000..7f8799b
 + * Physics is integrated lazily (1 ms max steps) up to the current virtual
 + * time whenever the ADC samples, the gate changes or a property is
 + * accessed, so the cost is proportional to the firmware's activity.
++ *
++ * An expansion panel that is not on the li-charger PCB gives firmware
++ * that adds a user interface something to talk to: push buttons (button0..3,
++ * active low with pull-ups), potentiometers on ADC2/ADC3 (pot0, pot1),
++ * LEDs whose brightness follows a GPIO or PWM output (aux-led0..2), and the
++ * MCU temperature seen by the internal sensor on ADC8 (mcu-temperature).
 + *
 + * Every model parameter is a QOM property ("number" = double, SI units)
 + * that can be set with -global li-charger-board.<name>=<value> or at run
@@ -1482,17 +1539,111 @@ index 0000000..7f8799b
 +    s->a_pullup[irq] = level;
 +}
 +
++/*
++ * Internal temperature sensor (ATmega328P datasheet, "Temperature
++ * Measurement"): typical 242 mV at -45 degC, 314 mV at 25 degC and 380 mV at
++ * 85 degC, about 1 mV/degC; linear between and beyond these points.
++ */
++static double board_temp_sensor_voltage(double t)
++{
++    if (t < 25) {
++        return 0.314 + (t - 25) * (0.314 - 0.242) / 70;
++    }
++    return 0.314 + (t - 25) * (0.380 - 0.314) / 60;
++}
++
 +uint32_t li_charger_board_adc_input(void *opaque, unsigned channel)
 +{
 +    LiChargerBoardState *s = opaque;
 +    double v;
 +
-+    if (channel >= 2) {
-+        return 0;   /* A2..A7 and the temperature sensor are not wired */
++    switch (channel) {
++    case 0:
++    case 1:
++        board_sync(s);
++        v = s->va[channel];
++        break;
++    case 2:     /* expansion panel potentiometers, wiper to the pin */
++        v = s->p.pot0 * s->p.vcc;
++        break;
++    case 3:
++        v = s->p.pot1 * s->p.vcc;
++        break;
++    case 8:     /* temperature sensor */
++        v = board_temp_sensor_voltage(s->p.mcu_temperature);
++        break;
++    default:
++        return 0;   /* A4..A7 are not wired */
 +    }
-+    board_sync(s);
-+    v = MIN(MAX(s->va[channel], 0.0), s->p.vcc);
++    v = MIN(MAX(v, 0.0), s->p.vcc);
 +    return lround(v * 1e6);
++}
++
++/*
++ * Expansion panel
++ */
++void li_charger_board_drive_inputs(LiChargerBoardState *s)
++{
++    /* Buttons switch the pin to GND; a panel pull-up holds it high */
++    for (unsigned i = 0; i < LI_CHARGER_BUTTONS; i++) {
++        qemu_set_irq(s->button_irq[i], !s->button[i]);
++    }
++}
++
++static void board_get_button(Object *obj, Visitor *v, const char *name,
++                             void *opaque, Error **errp)
++{
++    LiChargerBoardState *s = LI_CHARGER_BOARD(obj);
++    bool val = s->button[(uintptr_t)opaque];
++
++    visit_type_bool(v, name, &val, errp);
++}
++
++static void board_set_button(Object *obj, Visitor *v, const char *name,
++                             void *opaque, Error **errp)
++{
++    LiChargerBoardState *s = LI_CHARGER_BOARD(obj);
++    unsigned i = (uintptr_t)opaque;
++    bool val;
++
++    if (!visit_type_bool(v, name, &val, errp)) {
++        return;
++    }
++    s->button[i] = val;
++    qemu_set_irq(s->button_irq[i], !val);
++}
++
++static void board_set_aux_out(void *opaque, int irq, int level)
++{
++    LI_CHARGER_BOARD(opaque)->aux_out[irq] = level;
++}
++
++static void board_set_aux_oe(void *opaque, int irq, int level)
++{
++    LI_CHARGER_BOARD(opaque)->aux_oe[irq] = level;
++}
++
++/* LED brightness: PWM duty when output compare drives the pin, else level */
++static void board_get_aux_led(Object *obj, Visitor *v, const char *name,
++                              void *opaque, Error **errp)
++{
++    LiChargerBoardState *s = LI_CHARGER_BOARD(obj);
++    unsigned i = (uintptr_t)opaque;
++    double val = 0;
++
++    if (s->aux_oe[i]) {
++        AVRTimerOC oc = { 0 };
++
++        if (s->aux_timer[i]) {
++            avr_timer_get_oc(s->aux_timer[i], s->aux_channel[i], &oc);
++        }
++        if (oc.connected) {
++            val = (double)oc.duty / AVR_TIMER_DUTY_ONE;
++        } else {
++            val = s->aux_out[i] ? 1.0 : 0.0;
++        }
++    }
++    visit_type_number(v, name, &val, errp);
 +}
 +
 +/*
@@ -1558,6 +1709,12 @@ index 0000000..7f8799b
 +          "Load on the battery pack, A (positive discharges)"),
 +    PARAM("battery-ocv-offset", battery_ocv_offset, 0, -5, 5,
 +          "Shift of the cell OCV curve, V"),
++    PARAM("pot0", pot0, 0.5, 0, 1,
++          "Expansion panel potentiometer on ADC2, wiper position 0..1"),
++    PARAM("pot1", pot1, 0.5, 0, 1,
++          "Expansion panel potentiometer on ADC3, wiper position 0..1"),
++    PARAM("mcu-temperature", mcu_temperature, 25, -55, 150,
++          "MCU die temperature seen by the internal sensor (ADC8), degC"),
 +};
 +
 +static void board_get_param(Object *obj, Visitor *v, const char *name,
@@ -1847,6 +2004,22 @@ index 0000000..7f8799b
 +
 +    object_property_add_uint32_ptr(obj, "led-toggles", &s->led_toggles,
 +                                   OBJ_PROP_FLAG_READ);
++
++    /* Expansion panel */
++    qdev_init_gpio_out_named(dev, s->button_irq, "button",
++                             LI_CHARGER_BUTTONS);
++    qdev_init_gpio_in_named(dev, board_set_aux_out, "aux-led-out",
++                            LI_CHARGER_AUX_LEDS);
++    qdev_init_gpio_in_named(dev, board_set_aux_oe, "aux-led-oe",
++                            LI_CHARGER_AUX_LEDS);
++    for (unsigned i = 0; i < LI_CHARGER_AUX_LEDS; i++) {
++        g_autofree char *name = g_strdup_printf("aux-led%u-timer", i);
++
++        object_property_add_link(obj, name, TYPE_AVR_TIMER,
++                                 (Object **)&s->aux_timer[i],
++                                 object_property_allow_set_link,
++                                 OBJ_PROP_LINK_STRONG);
++    }
 +}
 +
 +static void board_realize(DeviceState *dev, Error **errp)
@@ -1863,6 +2036,12 @@ index 0000000..7f8799b
 +
 +static const Property board_properties[] = {
 +    DEFINE_PROP_UINT8("pwm-channel", LiChargerBoardState, pwm_channel, 0),
++    DEFINE_PROP_UINT8("aux-led0-channel", LiChargerBoardState,
++                      aux_channel[0], 0),
++    DEFINE_PROP_UINT8("aux-led1-channel", LiChargerBoardState,
++                      aux_channel[1], 0),
++    DEFINE_PROP_UINT8("aux-led2-channel", LiChargerBoardState,
++                      aux_channel[2], 0),
 +};
 +
 +static void board_class_init(ObjectClass *oc, const void *data)
@@ -1909,6 +2088,24 @@ index 0000000..7f8799b
 +                                  NULL);
 +    object_class_property_set_description(oc, "gate-history",
 +        "Last gate duty cycle changes as 't_ns:duty' pairs");
++
++    for (uintptr_t i = 0; i < LI_CHARGER_BUTTONS; i++) {
++        g_autofree char *name = g_strdup_printf("button%u", (unsigned)i);
++
++        object_class_property_add(oc, name, "bool", board_get_button,
++                                  board_set_button, NULL, (void *)i);
++        object_class_property_set_description(oc, name,
++            "Expansion panel push button, true while pressed (pulls its "
++            "pin low)");
++    }
++    for (uintptr_t i = 0; i < LI_CHARGER_AUX_LEDS; i++) {
++        g_autofree char *name = g_strdup_printf("aux-led%u", (unsigned)i);
++
++        object_class_property_add(oc, name, "number", board_get_aux_led,
++                                  NULL, NULL, (void *)i);
++        object_class_property_set_description(oc, name,
++            "Expansion panel LED brightness, 0..1 (PWM duty cycle)");
++    }
 +}
 +
 +static const TypeInfo board_types[] = {
@@ -1924,10 +2121,10 @@ index 0000000..7f8799b
 +DEFINE_TYPES(board_types)
 diff --git a/hw/avr/li_charger_board.h b/hw/avr/li_charger_board.h
 new file mode 100644
-index 0000000..045c01e
+index 0000000..681d255
 --- /dev/null
 +++ b/hw/avr/li_charger_board.h
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,128 @@
 +/*
 + * microfarad-de "li-charger" board model: power stage, sense network and
 + * Lithium-Ion battery attached to an ATmega328P (Arduino Pro Mini)
@@ -1938,6 +2135,7 @@ index 0000000..045c01e
 +#ifndef HW_AVR_LI_CHARGER_BOARD_H
 +#define HW_AVR_LI_CHARGER_BOARD_H
 +
++#include "hw/core/irq.h"
 +#include "hw/core/qdev.h"
 +#include "hw/timer/avr_timer.h"
 +#include "qemu/notify.h"
@@ -1947,6 +2145,15 @@ index 0000000..045c01e
 +OBJECT_DECLARE_SIMPLE_TYPE(LiChargerBoardState, LI_CHARGER_BOARD)
 +
 +#define LI_CHARGER_HIST 128
++
++/*
++ * Expansion panel (not on the li-charger PCB): push buttons, potentiometers
++ * and auxiliary LEDs for firmware that adds a user interface, and the MCU's
++ * internal temperature sensor.
++ */
++#define LI_CHARGER_BUTTONS  4
++#define LI_CHARGER_POTS     2
++#define LI_CHARGER_AUX_LEDS 3
 +
 +typedef struct LiChargerEvent {
 +    int64_t t_ns;
@@ -1987,6 +2194,10 @@ index 0000000..045c01e
 +    double battery_c1;
 +    double battery_load_current;    /* whole pack, A, + discharges */
 +    double battery_ocv_offset;
++    /* expansion panel */
++    double pot0;                    /* wiper position, 0..1 */
++    double pot1;
++    double mcu_temperature;         /* degC, internal sensor (ADC8) */
 +    /* switches */
 +    bool battery_connected;
 +    bool output_short;
@@ -2003,6 +2214,14 @@ index 0000000..045c01e
 +    Notifier pwm_notifier;
 +
 +    LiChargerParams p;
++
++    /* expansion panel */
++    bool button[LI_CHARGER_BUTTONS];            /* pressed */
++    qemu_irq button_irq[LI_CHARGER_BUTTONS];    /* level on the MCU pin */
++    AVRTimerState *aux_timer[LI_CHARGER_AUX_LEDS]; /* OC source, or NULL */
++    uint8_t aux_channel[LI_CHARGER_AUX_LEDS];
++    bool aux_out[LI_CHARGER_AUX_LEDS];          /* pin driven high */
++    bool aux_oe[LI_CHARGER_AUX_LEDS];           /* pin is an output */
 +
 +    /* digital inputs from the MCU */
 +    bool gate_out;              /* gate pin driven high */
@@ -2030,6 +2249,8 @@ index 0000000..045c01e
 +};
 +
 +uint32_t li_charger_board_adc_input(void *opaque, unsigned channel);
++/* Drive the panel's inputs onto the MCU pins (call once they are wired) */
++void li_charger_board_drive_inputs(LiChargerBoardState *s);
 +
 +#endif /* HW_AVR_LI_CHARGER_BOARD_H */
 diff --git a/hw/avr/meson.build b/hw/avr/meson.build
