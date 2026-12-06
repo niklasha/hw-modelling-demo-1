@@ -1,0 +1,25 @@
+From: li-charger mock hardware
+Subject: [PATCH] hw/avr: ATmega328P peripherals and the li-charger board
+
+Mock hardware for regression testing the li-charger firmware
+(https://github.com/microfarad-de/li-charger) on QEMU v11.1.4:
+
+* target/avr: interrupt acknowledge GPIOs ("int-ack"), so level/flag
+  based peripherals can clear their flags when the CPU vectors, and a
+  "wdr" GPIO pulsed by the WDR instruction.
+* atmega: register the CPU for system reset; before, a watchdog or
+  system_reset reset the peripherals but left the CPU running.
+* avr-gpio: PIN/DDR/PORT with PINx toggling, pull-up and output-enable
+  outputs.
+* avr-timer: replaces avr-timer16; 8 and 16 bit timers with all WGM
+  modes, output compare duty cycle API for PWM consumers.
+* avr-adc: 10 bit ADC with reference selection, timing, ADLAR, data lock,
+  noise injection and an analog input callback.
+* avr-eeprom: timed EEMPE/EEPE writes, block backend ("drive") for
+  persistence.
+* avr-wdt: watchdog with WDCE sequence, interrupt and reset modes, MCUSR.
+* avr-usart: frame timing for TX (buffer + shift register) and RX.
+* li-charger machine: ATmega328P at 16 MHz plus a board model of the
+  power stage, sense network and Li-ion battery, all exposed as QOM
+  properties under /machine/charger.
+

@@ -1,0 +1,441 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>li-charger Mock Hardware</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;600;800&display=swap">
+<style>
+/* VOICE work: a technical reference for firmware and test engineers
+   IDEA a transit map of the board: each net is a coloured line, each part a station
+   PICTURE the power loop with the MCU inside it, sense lines and the host below
+   COLOUR white or night ground; red power, blue analog sense, amber control, green data
+   TYPE Figtree 800 for titles, Figtree for text, system monospace for registers
+   LAYOUT title and finding over a full-width map, then reference sections in one column */
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#0e1116);--ink:light-dark(#111418,#e8ecf1);--soft:light-dark(#5b6370,#9ba5b3);--rule:light-dark(#e4e7eb,#252b34);--panel:light-dark(#f5f6f8,#151a21);--red:light-dark(#e6261f,#ff5b50);--blue:light-dark(#0a5cff,#5c94ff);--amber:light-dark(#ffb400,#ffc53d);--green:light-dark(#00a05a,#2fd086);--frame:light-dark(#9aa3ae,#4a5260)}
+:root[data-theme=light]{color-scheme:light}
+:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:72px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Figtree,system-ui,-apple-system,"Segoe UI",sans-serif;overflow-x:clip}
+.band{padding:clamp(28px,4vw,56px) max(5vw,16px)}
+.wrap{max-width:1180px;margin:0 auto}
+h1{font-size:clamp(32px,4.4vw,50px);line-height:1.05;letter-spacing:-.02em;font-weight:800;margin:0 0 14px;text-wrap:balance;max-width:22ch}
+h2{font-size:28px;line-height:1.15;letter-spacing:-.01em;font-weight:800;margin:0 0 10px;text-wrap:balance}
+h3{font-size:17px;margin:22px 0 6px;font-weight:700}
+p{margin:0 0 12px;max-width:72ch}
+.lead{font-size:18px;max-width:68ch}
+.meta{color:var(--soft);font-size:14px}
+code,pre,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13.5px}
+code{overflow-wrap:anywhere}
+pre{background:var(--panel);border:1px solid var(--rule);border-radius:10px;padding:14px 16px;margin:0;line-height:1.5;overflow-x:auto}
+.code{position:relative;margin:10px 0 18px}
+.copy{position:absolute;top:8px;right:8px;font:600 13px Figtree,system-ui,sans-serif;background:var(--bg);color:var(--ink);border:1px solid var(--rule);border-radius:8px;padding:6px 12px;min-height:34px;cursor:pointer}
+.copy:focus-visible,a:focus-visible,summary:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+nav.scroll{display:flex;gap:6px 18px;flex-wrap:wrap;padding:12px max(5vw,16px);border-block:1px solid var(--rule);font-weight:600;font-size:15px;background:var(--bg)}
+nav.scroll a{color:var(--ink);text-decoration:none;padding:4px 0;border-bottom:2px solid transparent}
+nav.scroll a:hover{border-bottom-color:var(--red)}
+@media(min-width:900px){nav.scroll{position:sticky;top:0;z-index:2}}
+.scroll{overflow-x:auto}
+section{border-bottom:1px solid var(--rule)}
+figure{margin:18px 0 0}
+figcaption{color:var(--soft);font-size:14px;margin-top:8px;max-width:80ch}
+.map svg{display:block;width:100%;min-width:760px;height:auto}
+.l-pw{fill:none;stroke:var(--red);stroke-width:9;stroke-linejoin:round}
+.l-an{fill:none;stroke:var(--blue);stroke-width:5;stroke-linejoin:round}
+.l-ct{fill:none;stroke:var(--amber);stroke-width:5;stroke-linejoin:round}
+.l-dt{fill:none;stroke:var(--green);stroke-width:5}
+.dash{stroke-dasharray:9 7}
+.case{fill:none;stroke:var(--bg);stroke-width:15}
+.frame{fill:none;stroke:var(--frame);stroke-width:1.5;stroke-dasharray:6 6}
+.st{fill:var(--bg);stroke:var(--ink);stroke-width:2.5}
+.st2{fill:var(--panel);stroke:var(--ink);stroke-width:2.5}
+.led{fill:var(--amber);stroke:var(--ink);stroke-width:2}
+svg text{fill:var(--ink);font-size:11.5px;font-family:Figtree,system-ui,sans-serif}
+svg .tn{font-size:13px;font-weight:700}
+svg .tm{font-size:16px;font-weight:800}
+svg .ts{fill:var(--soft);font-size:11px}
+.key{display:flex;flex-wrap:wrap;gap:8px 22px;margin-top:12px;font-size:14px}
+.key span{display:inline-flex;align-items:center;gap:8px}
+.key i{display:inline-block;width:26px;height:6px;border-radius:3px}
+table{border-collapse:collapse;width:100%;font-size:15px}
+th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--rule);vertical-align:top}
+th{font-weight:700;font-size:14px;color:var(--soft);border-bottom:2px solid var(--rule)}
+td.n,th.n{text-align:right;white-space:nowrap}
+.tag{display:inline-block;font-size:12.5px;font-weight:600;padding:1px 8px;border-radius:10px;white-space:nowrap;border:1px solid var(--rule)}
+.ok{color:var(--green);border-color:color-mix(in srgb,var(--green) 45%,transparent)}
+.stub{color:var(--soft)}
+.un{color:var(--red);border-color:color-mix(in srgb,var(--red) 45%,transparent)}
+.new{color:var(--blue);border-color:color-mix(in srgb,var(--blue) 45%,transparent)}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,330px),1fr));gap:14px;margin-top:16px}
+.card{border:1px solid var(--rule);border-radius:12px;padding:16px 18px;background:var(--bg)}
+.card h3{margin:0 0 4px;display:flex;align-items:center;gap:10px}
+.card h3 i{width:14px;height:14px;border-radius:50%;flex:none}
+.card p{font-size:15px;margin:0 0 8px}
+.card .props{font-size:13px;color:var(--soft)}
+.mem{display:flex;height:46px;border-radius:8px;overflow:hidden;border:1px solid var(--rule);margin:14px 0 8px}
+.mem div{display:flex;align-items:center;justify-content:center;font-size:13px;font-weight:600;color:#fff;white-space:nowrap}
+.memkey{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr));gap:6px 18px;font-size:14px;margin-bottom:8px}
+.memkey span{display:flex;gap:8px;align-items:baseline}
+.memkey b{display:inline-block;width:12px;height:12px;border-radius:3px;flex:none;align-self:center}
+.stack3{display:grid;gap:10px;margin-top:16px}
+.layer{display:grid;grid-template-columns:150px minmax(0,1fr);gap:16px;align-items:start;border:1px solid var(--rule);border-radius:12px;padding:14px 18px}
+.layer h3{margin:0;font-size:15px}
+.layer .items{display:flex;flex-wrap:wrap;gap:8px}
+.chip{border:1px solid var(--rule);background:var(--panel);border-radius:8px;padding:6px 10px;font-size:14px}
+.chip b{display:block;font-size:14px}
+.chip span{color:var(--soft);font-size:13px}
+ol.steps{padding-left:22px;max-width:80ch}
+ol.steps li{margin-bottom:8px}
+details{margin-top:14px}
+summary{cursor:pointer;font-weight:700;padding:6px 0}
+.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:12px 32px}
+@media(max-width:600px){table{font-size:13px}th,td{padding:6px 4px}.layer{grid-template-columns:minmax(0,1fr)}.stack thead{display:none}.stack tr{display:grid;padding-block:10px;border-bottom:1px solid var(--rule)}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:8.5em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:8em;margin-inline-start:-8.5em;color:var(--soft);font-weight:600}.stack td:empty{display:none}}
+@media(prefers-reduced-motion:no-preference){.flow{stroke-dasharray:3 15;animation:run 1.4s linear infinite}@keyframes run{to{stroke-dashoffset:-36}}}
+</style>
+</head>
+<body>
+<header class="band">
+<div class="wrap">
+<h1>One PWM switch, two sense lines, one ATmega328P</h1>
+<p class="lead">This is the li-charger board as QEMU emulates it. Firmware for an ATmega328P at 16 MHz runs on it unchanged. It sees the same pins, registers and analog behaviour as on the real board.</p>
+<p class="lead">Every component value and every fault is a QOM property that tests can set while the firmware runs. Nothing on this page assumes a particular firmware.</p>
+<p class="meta">Status 6 Dec 2026. Live: the MCU, the power stage and the built-in battery. Being added: the expansion panel, separate battery objects with thermal and safety models, and the dashboard.</p>
+<figure class="map">
+<div class="scroll">
+<svg viewBox="0 0 960 640" role="img" aria-label="The power loop runs from the adapter through Q1, D1 and the pack to the shunt; the MCU drives Q1 and senses B+ and B-; the host reaches the machine over serial and QMP">
+<defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="var(--red)"/></marker></defs>
+<rect class="frame" x="24" y="16" width="912" height="490" rx="18"/>
+<text class="ts" x="44" y="42">QEMU machine li-charger · -icount shift=6</text>
+<path class="l-pw" d="M150 80H810L840 110V440L810 470H150L120 440V110Z"/>
+<path class="flow" d="M150 80H810L840 110V440L810 470H150L120 440V110Z" fill="none" stroke="var(--bg)" stroke-width="3"/>
+<path class="l-an" d="M700 80V136"/>
+<path class="l-an" d="M700 208V230H580"/>
+<path class="l-an" d="M770 470V356H755"/>
+<path class="l-an" d="M645 356H580"/>
+<path class="l-ct" d="M330 190V162"/>
+<path class="l-ct" d="M330 128V108"/>
+<path class="l-ct" d="M300 360H252"/>
+<path class="case" d="M360 452V488"/>
+<path class="case" d="M520 452V488"/>
+<path class="l-ct" d="M360 390V545"/>
+<path class="l-dt" d="M520 390V545"/>
+<path class="l-dt dash" d="M820 545V506"/>
+<rect class="st" x="60" y="225" width="120" height="96" rx="10"/>
+<rect class="st" x="255" y="52" width="150" height="56" rx="10"/>
+<rect class="st" x="270" y="128" width="120" height="34" rx="8"/>
+<rect class="st" x="490" y="52" width="120" height="56" rx="10"/>
+<circle class="st" cx="700" cy="80" r="8"/>
+<rect class="st" x="645" y="136" width="110" height="72" rx="10"/>
+<rect class="st" x="770" y="150" width="140" height="180" rx="12"/>
+<rect class="st" x="645" y="320" width="110" height="72" rx="10"/>
+<rect class="st" x="610" y="442" width="120" height="56" rx="10"/>
+<circle class="st" cx="770" cy="470" r="7"/>
+<rect class="st2" x="300" y="190" width="280" height="200" rx="14"/>
+<circle class="led" cx="238" cy="360" r="12"/>
+<rect class="st" x="150" y="545" width="250" height="76" rx="12"/>
+<rect class="st" x="470" y="545" width="430" height="76" rx="12"/>
+<g text-anchor="middle">
+<text class="tn" x="120" y="251">DC adapter</text>
+<text x="120" y="270">19.5 V, 0.1 Ω</text>
+<text x="120" y="288">3.33 A limit</text>
+<text class="ts" x="120" y="306">supply-*</text>
+<text class="tn" x="330" y="76">Q1 IRF5305</text>
+<text x="330" y="95">P-FET, 0.06 Ω</text>
+<text x="330" y="150">Q2 BC547 driver</text>
+<text class="tn" x="550" y="76">D1 BY255</text>
+<text x="550" y="95">0.65 V, 0.08 Ω</text>
+<text class="tn" x="700" y="58">B+</text>
+<text class="tn" x="700" y="158">Divider</text>
+<text x="700" y="176">180k / 10k</text>
+<text x="700" y="194">τ 0.95 ms</text>
+<text x="640" y="222">ADC0 · A0</text>
+<text class="tn" x="840" y="176">Li-ion pack</text>
+<text x="840" y="198">N cells in series</text>
+<text x="840" y="216">OCV(SoC), R0, RC</text>
+<text x="840" y="234">hysteresis</text>
+<text x="840" y="252">thermal mass</text>
+<text x="840" y="270">protection (BMS)</text>
+<text x="840" y="288">safety monitor</text>
+<text class="ts" x="840" y="314">battery-*</text>
+<text class="tn" x="700" y="342">RC filter</text>
+<text x="700" y="360">10k, 100 nF</text>
+<text x="700" y="378">τ 1.0 ms</text>
+<text x="612" y="348">ADC1 · A1</text>
+<text class="tn" x="670" y="466">Rs 0.5 Ω</text>
+<text x="670" y="485">low-side shunt</text>
+<text class="tn" x="770" y="496">B−</text>
+<text class="ts" x="230" y="494">0 V return</text>
+<text class="tm" x="440" y="220">ATmega328P</text>
+<text class="ts" x="440" y="238">16 MHz · Arduino Pro Mini</text>
+<text x="440" y="264">Timer1 OC1A → gate PWM</text>
+<text x="440" y="282">ADC 10 bit · 1.1 V reference</text>
+<text x="440" y="300">USART0 · EEPROM 1 KiB</text>
+<text x="440" y="318">Watchdog · Timer0 · Timer2</text>
+<text x="440" y="336">GPIO ports B, C, D</text>
+<text class="ts" x="440" y="372">/machine/mcu</text>
+<text x="238" y="392">LED D13 · PB5</text>
+<text class="tn" x="275" y="568">Expansion panel (being added)</text>
+<text x="275" y="587">Buttons PD2–PD5 · pots ADC2, ADC3</text>
+<text x="275" y="605">Aux LEDs PB2–PB4 · die temp ADC8</text>
+<text class="tn" x="685" y="568">Host: QMP socket and serial socket</text>
+<text x="685" y="587">pytest harness · dashboard · your own scripts</text>
+<text x="685" y="605">EEPROM image file · qemu.log checks</text>
+</g>
+<text class="tn" x="134" y="214">+</text>
+<text class="tn" x="134" y="340">−</text>
+<text x="340" y="181">D9 · PB1 · OC1A</text>
+<text x="368" y="432">buttons, pots, LEDs</text>
+<text x="528" y="432">USART0 serial</text>
+<text x="828" y="530">QMP</text>
+</svg>
+</div>
+<div class="key" aria-hidden="true">
+<span><i style="background:var(--red)"></i>Power path, charge current flows clockwise</span>
+<span><i style="background:var(--blue)"></i>Analog sense</span>
+<span><i style="background:var(--amber)"></i>Control and indication</span>
+<span><i style="background:var(--green)"></i>Data to the host</span>
+<span><i style="background:repeating-linear-gradient(90deg,var(--frame) 0 6px,transparent 6px 12px)"></i>Emulation boundary</span>
+</div>
+<figcaption>Q1 switches the adapter straight onto the pack, with no inductor or linear regulator. During each PWM on-time the adapter's current limit sets the current; the duty cycle sets the average. The MCU measures B+ through the divider and the charge current through the shunt.</figcaption>
+</figure>
+</div>
+</header>
+
+<nav class="scroll" aria-label="Sections">
+<a href="#modules">Modules</a><a href="#signals">Signal chain</a><a href="#pins">Pin map</a><a href="#memory">Memory map</a><a href="#stack">Emulation stack</a><a href="#properties">Properties</a><a href="#setup">Setup</a><a href="#fidelity">Fidelity</a>
+</nav>
+
+<section id="modules" class="band"><div class="wrap">
+<h2>Nine modules, each with its own knobs</h2>
+<p>Each module below is a piece of the emulated board. The properties under each are the QOM names that configure it or report its state.</p>
+<div class="cards">
+<div class="card"><h3><i style="background:var(--red)"></i>Supply</h3><p>A laptop adapter: an open-circuit voltage behind a source resistance, with a constant-current limit. Setting the voltage to 0 V models a missing adapter or an open power path.</p><div class="props mono">supply-voltage · supply-resistance · supply-current-limit · supply-current</div></div>
+<div class="card"><h3><i style="background:var(--red)"></i>Pass element and gate drive</h3><p>Q1, an IRF5305 P-FET on the high side, is driven through Q2, a BC547, from D9. Q1 is on while D9 is high. The board reads the duty cycle and period from the Timer1 OC1A output.</p><p>With D9 an input and its pull-up enabled, <code>gate-pullup-on</code> decides whether the weak pull-up turns Q1 on. It is on by default, as on the real board.</p><div class="props mono">fet-rds-on · gate-pullup-on · gate-duty · gate-on-time · gate-history</div></div>
+<div class="card"><h3><i style="background:var(--red)"></i>Diode and wiring</h3><p>D1, a BY255, blocks current from the pack back into the adapter. Wire and contact resistance sit in series with the pack. The output capacitance and the divider set the voltage at open terminals.</p><div class="props mono">diode-vf · diode-resistance · wire-resistance · output-capacitance</div></div>
+<div class="card"><h3><i style="background:var(--red)"></i>Battery pack</h3><p>N cells in series, with an OCV(SoC) curve, ohmic R0 and an R1‖C1 polarization stage. A constant-current load and an OCV offset can be injected as faults.</p><p>State of charge and OCV are writable.</p><div class="props mono">battery-cells · battery-capacity · battery-r0 · battery-r1 · battery-c1 · battery-load-current · battery-ocv-offset · battery-connected · battery-soc · battery-ocv</div></div>
+<div class="card"><h3><i style="background:var(--blue)"></i>Voltage sense</h3><p>A 180 kΩ / 10 kΩ divider from B+ to ADC0, with 100 nF. The 0.95 ms time constant averages the PWM. An enabled pull-up on PC0 disturbs the reading, as on hardware.</p><div class="props mono">divider-top · divider-bottom · a0-capacitance · mcu-pullup · v1 · adc0-voltage</div></div>
+<div class="card"><h3><i style="background:var(--blue)"></i>Current sense</h3><p>A 0.5 Ω low-side shunt between B− and ground, read on ADC1 through 10 kΩ and 100 nF (τ 1 ms). The pack voltage is V1 − V2.</p><div class="props mono">shunt-resistance · a1-resistance · a1-capacitance · v2 · adc1-voltage · battery-current</div></div>
+<div class="card"><h3><i style="background:var(--amber)"></i>MCU core and timers</h3><p>An ATmega328P at 16 MHz with 32 KiB flash, 2 KiB SRAM and 1 KiB EEPROM. Timers 0, 1 and 2 are 8 and 16 bit, with all waveform generation modes. Their output compare drives the board.</p><p>The watchdog counts its resets, and the EEPROM persists in a raw image file.</p><div class="props mono">/machine/mcu/timer0..2 · wdt reset-count · avr-eeprom.drive · vcc</div></div>
+<div class="card"><h3><i style="background:var(--amber)"></i>Indication and panel</h3><p>The status LED is on D13, and its history records every change. The expansion panel, being added, has four buttons on PD2 to PD5 (active low) and two potentiometers on ADC2 and ADC3. It also adds three dimmable LEDs on PB2 to PB4 and the die temperature on ADC8.</p><div class="props mono">led · led-toggles · led-history · button0..3 · pot0..1 · aux-led0..2 · mcu-temperature</div></div>
+<div class="card"><h3><i style="background:var(--green)"></i>Serial interface</h3><p>USART0 with real frame timing, so 115200 baud takes real virtual time. It is exposed as a QEMU character device, usually a Unix socket.</p><div class="props mono">-serial chardev:ser0</div></div>
+</div>
+</div></section>
+
+<section id="signals" class="band"><div class="wrap">
+<h2>One ADC count is 20.4 mV on B+ and 2.15 mA on the shunt</h2>
+<p>These are the conversions any firmware needs, with the internal 1.1 V reference selected. AVcc follows <code>vcc</code> (5.0 V). AREF is not connected.</p>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Quantity</th><th>From the ADC</th><th class="n">Per count</th><th>Settling</th></tr></thead>
+<tbody>
+<tr><td>B+ potential V1</td><td class="mono">ADC0 × 1.1 / 1024 × (180k + 10k) / 10k</td><td class="n">20.41 mV</td><td>τ 0.95 ms</td></tr>
+<tr><td>Shunt voltage V2</td><td class="mono">ADC1 × 1.1 / 1024</td><td class="n">1.074 mV</td><td>τ 1.0 ms</td></tr>
+<tr><td>Charge current</td><td class="mono">V2 / 0.5 Ω</td><td class="n">2.148 mA</td><td>τ 1.0 ms</td></tr>
+<tr><td>Pack voltage</td><td class="mono">V1 − V2</td><td class="n">20.4 mV</td><td>both</td></tr>
+<tr><td>Bandgap, channel 14</td><td class="mono">1.1 V</td><td class="n">self-test</td><td>none</td></tr>
+<tr><td>Ground, channel 15</td><td class="mono">0 V</td><td class="n">self-test</td><td>none</td></tr>
+</tbody></table></div>
+<div class="grid2">
+<div>
+<h3>PWM</h3>
+<p>The board takes the duty cycle and period from Timer1 channel A in any mode. The model averages the electrical solution over each PWM period. This holds while the period is far shorter than the 1 ms filters, as at 31.4 kHz (phase-correct 8-bit, no prescaler).</p>
+<p>Below about 1 kHz the averaging no longer describes the ripple the ADC would see.</p>
+</div>
+<div>
+<h3>Pulse current</h3>
+<p>During each on-time the current is set by the adapter limit (3.33 A), not by the duty cycle. At 1 A average the duty is about 30 % and the RMS current about 1.8 A.</p>
+<p>The pack heats about 3.3 times as much as with 1 A of DC.</p>
+</div>
+</div>
+</div></section>
+
+<section id="pins" class="band"><div class="wrap">
+<h2>Six pins are wired on the board; the panel adds nine more</h2>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Pin</th><th>Arduino</th><th>Function</th><th>Connected to</th><th>Status</th></tr></thead>
+<tbody>
+<tr><td class="mono">PB1</td><td>D9</td><td>OC1A, gate PWM, output</td><td>Q2 base through R3, then the Q1 gate</td><td><span class="tag ok">modelled</span></td></tr>
+<tr><td class="mono">PB5</td><td>D13</td><td>Status LED, output</td><td>LED through R6</td><td><span class="tag ok">modelled</span></td></tr>
+<tr><td class="mono">PC0</td><td>A0</td><td>ADC0</td><td>B+ divider</td><td><span class="tag ok">modelled</span></td></tr>
+<tr><td class="mono">PC1</td><td>A1</td><td>ADC1</td><td>Shunt RC filter</td><td><span class="tag ok">modelled</span></td></tr>
+<tr><td class="mono">PD0, PD1</td><td>D0, D1</td><td>RXD, TXD</td><td>Host serial (chardev)</td><td><span class="tag ok">modelled</span></td></tr>
+<tr><td class="mono">PD2–PD5</td><td>D2–D5</td><td>Buttons 0–3, active low, panel pull-ups</td><td>Expansion panel</td><td><span class="tag new">being added</span></td></tr>
+<tr><td class="mono">PC2, PC3</td><td>A2, A3</td><td>Potentiometers 0 and 1, 0 to Vcc</td><td>Expansion panel</td><td><span class="tag new">being added</span></td></tr>
+<tr><td class="mono">PB2</td><td>D10</td><td>Aux LED 0, OC1B PWM</td><td>Expansion panel</td><td><span class="tag new">being added</span></td></tr>
+<tr><td class="mono">PB3</td><td>D11</td><td>Aux LED 1, OC2A PWM</td><td>Expansion panel</td><td><span class="tag new">being added</span></td></tr>
+<tr><td class="mono">PB4</td><td>D12</td><td>Aux LED 2, GPIO</td><td>Expansion panel</td><td><span class="tag new">being added</span></td></tr>
+<tr><td class="mono">ADC8</td><td>none</td><td>Die temperature, about 314 mV at 25 °C</td><td><code>mcu-temperature</code></td><td><span class="tag new">being added</span></td></tr>
+<tr><td class="mono">PC6</td><td>RESET</td><td>Reset button</td><td>QMP <code>system_reset</code></td><td><span class="tag ok">modelled</span></td></tr>
+<tr><td class="mono">PB0, PC4, PC5, PD6, PD7</td><td>D8, A4, A5, D6, D7</td><td>Not connected. Inputs read their pull-up level, or low.</td><td>Nothing (TWI and comparator not modelled)</td><td><span class="tag stub">free</span></td></tr>
+</tbody></table></div>
+<p class="meta">A pin configured as an output reads back what it drives. An input reads its external level where something drives it, otherwise the PORT bit (pull-up); a floating pin reads low.</p>
+</div></section>
+
+<section id="memory" class="band"><div class="wrap">
+<h2>Data space: 2,304 bytes, of which 2 KiB is SRAM</h2>
+<p>Flash is 32 KiB at QEMU address 0x000000; the data space starts at QEMU address 0x800000. The EEPROM (1 KiB) is not mapped and is reached through EEAR, EEDR and EECR.</p>
+<p>An "unimplemented device" backs the whole I/O range. Under <code>-d unimp</code>, any access to a register without a model is logged. <code>-d invalid_mem</code> logs accesses outside every region.</p>
+<div class="mem" role="img" aria-label="Data space: registers 32 bytes, I/O 64 bytes, extended I/O 160 bytes, SRAM 2048 bytes">
+<div style="width:1.4%;background:#111418"></div><div style="width:2.8%;background:var(--amber)"></div><div style="width:6.9%;background:var(--blue)"></div><div style="width:88.9%;background:var(--green)">SRAM 0x0100–0x08FF</div>
+</div>
+<div class="memkey">
+<span><b style="background:#111418;border:1px solid var(--soft)"></b><span><span class="mono">0x0000–0x001F</span> R0–R31</span></span>
+<span><b style="background:var(--amber)"></b><span><span class="mono">0x0020–0x005F</span> I/O, IN and OUT 0x00–0x3F</span></span>
+<span><b style="background:var(--blue)"></b><span><span class="mono">0x0060–0x00FF</span> extended I/O</span></span>
+<span><b style="background:var(--green)"></b><span><span class="mono">0x0100–0x08FF</span> SRAM, 2 KiB</span></span>
+</div>
+<h3>Peripheral registers (data-space addresses)</h3>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Address</th><th>Registers</th><th>Device</th><th>QOM path</th><th>Status</th></tr></thead>
+<tbody>
+<tr><td class="mono">0x23–0x25</td><td>PINB, DDRB, PORTB</td><td>GPIO B</td><td class="mono">/machine/mcu/gpiob</td><td><span class="tag ok">modelled</span></td></tr>
+<tr><td class="mono">0x26–0x28</td><td>PINC, DDRC, PORTC</td><td>GPIO C</td><td class="mono">/machine/mcu/gpioc</td><td><span class="tag ok">modelled</span></td></tr>
+<tr><td class="mono">0x29–0x2B</td><td>PIND, DDRD, PORTD</td><td>GPIO D</td><td class="mono">/machine/mcu/gpiod</td><td><span class="tag ok">modelled</span></td></tr>
+<tr><td class="mono">0x35–0x37</td><td>TIFR0, TIFR1, TIFR2</td><td>Timer flags</td><td class="mono">/machine/mcu/timer0..2</td><td><span class="tag ok">modelled</span></td></tr>
+<tr><td class="mono">0x3B–0x3E</td><td>PCIFR, EIFR, EIMSK, GPIOR0</td><td>External interrupts</td><td>none</td><td><span class="tag un">unimp</span></td></tr>
+<tr><td class="mono">0x3F–0x42</td><td>EECR, EEDR, EEARL, EEARH</td><td>EEPROM</td><td class="mono">/machine/mcu/eeprom</td><td><span class="tag ok">modelled</span></td></tr>
+<tr><td class="mono">0x43</td><td>GTCCR</td><td>Timer prescaler control</td><td>none</td><td><span class="tag un">unimp</span></td></tr>
+<tr><td class="mono">0x44–0x48</td><td>TCCR0A, TCCR0B, TCNT0, OCR0A, OCR0B</td><td>Timer0</td><td class="mono">/machine/mcu/timer0</td><td><span class="tag ok">modelled</span></td></tr>
+<tr><td class="mono">0x4A, 0x4B</td><td>GPIOR1, GPIOR2</td><td>General purpose</td><td>none</td><td><span class="tag un">unimp</span></td></tr>
+<tr><td class="mono">0x4C–0x4E</td><td>SPCR, SPSR, SPDR</td><td>SPI</td><td class="mono">avr-spi</td><td><span class="tag stub">stub</span></td></tr>
+<tr><td class="mono">0x50</td><td>ACSR</td><td>Analog comparator</td><td>none</td><td><span class="tag un">unimp</span></td></tr>
+<tr><td class="mono">0x53</td><td>SMCR</td><td>Sleep mode control</td><td>none</td><td><span class="tag un">unimp</span></td></tr>
+<tr><td class="mono">0x54</td><td>MCUSR</td><td>Reset flags</td><td class="mono">/machine/mcu/wdt</td><td><span class="tag ok">modelled</span></td></tr>
+<tr><td class="mono">0x55, 0x57</td><td>MCUCR, SPMCSR</td><td>MCU control, self-programming</td><td>none</td><td><span class="tag un">unimp</span></td></tr>
+<tr><td class="mono">0x5D–0x5F</td><td>SPL, SPH, SREG</td><td>CPU</td><td class="mono">/machine/mcu/cpu</td><td><span class="tag ok">modelled</span></td></tr>
+<tr><td class="mono">0x60</td><td>WDTCSR</td><td>Watchdog</td><td class="mono">/machine/mcu/wdt</td><td><span class="tag ok">modelled</span></td></tr>
+<tr><td class="mono">0x61, 0x66</td><td>CLKPR, OSCCAL</td><td>Clock</td><td>none</td><td><span class="tag un">unimp</span></td></tr>
+<tr><td class="mono">0x64</td><td>PRR</td><td>Power reduction</td><td class="mono">/machine/mcu/power0</td><td><span class="tag ok">modelled</span></td></tr>
+<tr><td class="mono">0x68–0x6D</td><td>PCICR, EICRA, PCMSK0–2</td><td>External interrupts</td><td>none</td><td><span class="tag un">unimp</span></td></tr>
+<tr><td class="mono">0x6E–0x70</td><td>TIMSK0, TIMSK1, TIMSK2</td><td>Timer interrupt masks</td><td class="mono">/machine/mcu/timer0..2</td><td><span class="tag ok">modelled</span></td></tr>
+<tr><td class="mono">0x74, 0x75</td><td>Reserved on the 328</td><td>External memory</td><td class="mono">avr-ext-mem-ctrl</td><td><span class="tag stub">stub</span></td></tr>
+<tr><td class="mono">0x78–0x7F</td><td>ADCL, ADCH, ADCSRA, ADCSRB, ADMUX, DIDR0, DIDR1</td><td>ADC</td><td class="mono">/machine/mcu/adc</td><td><span class="tag ok">modelled</span></td></tr>
+<tr><td class="mono">0x80–0x8B</td><td>TCCR1A/B/C, TCNT1, ICR1, OCR1A, OCR1B</td><td>Timer1</td><td class="mono">/machine/mcu/timer1</td><td><span class="tag ok">modelled</span></td></tr>
+<tr><td class="mono">0xB0–0xB4</td><td>TCCR2A, TCCR2B, TCNT2, OCR2A, OCR2B</td><td>Timer2 (synchronous)</td><td class="mono">/machine/mcu/timer2</td><td><span class="tag ok">modelled</span></td></tr>
+<tr><td class="mono">0xB6</td><td>ASSR</td><td>Timer2 asynchronous</td><td>none</td><td><span class="tag un">unimp</span></td></tr>
+<tr><td class="mono">0xB8–0xBD</td><td>TWBR, TWSR, TWAR, TWDR, TWCR, TWAMR</td><td>TWI</td><td class="mono">avr-twi</td><td><span class="tag stub">stub</span></td></tr>
+<tr><td class="mono">0xC0–0xC6</td><td>UCSR0A/B/C, UBRR0L/H, UDR0</td><td>USART0</td><td class="mono">/machine/mcu/usart0</td><td><span class="tag ok">modelled</span></td></tr>
+</tbody></table></div>
+<p class="meta"><span class="tag ok">modelled</span> behaves as in the datasheet. <span class="tag stub">stub</span> accepts accesses and logs them as unimplemented. <span class="tag un">unimp</span> is caught by the I/O catch-all and logged. The regression harness fails a test on any of these log lines.</p>
+<details>
+<summary>Interrupt vectors (26, datasheet numbering)</summary>
+<div class="scroll"><table class="stack">
+<thead><tr><th class="n">Vector</th><th class="n">Flash address</th><th>Source</th><th>Status</th></tr></thead>
+<tbody id="vec"></tbody></table></div>
+</details>
+</div></section>
+
+<section id="stack" class="band"><div class="wrap">
+<h2>Four layers between a test and the silicon model</h2>
+<p>Clients talk to one QEMU process through two sockets and two files. Virtual time comes from instruction counting, so a run is deterministic and timeouts are in virtual seconds.</p>
+<div class="stack3">
+<div class="layer"><h3>Clients</h3><div class="items">
+<div class="chip"><b>pytest harness</b><span>tests/licharger: LiChargerSim, EEPROM image builder</span></div>
+<div class="chip"><b>Dashboard</b><span>tools/dashboard, HTTP and SSE on 127.0.0.1 (being built)</span></div>
+<div class="chip"><b>Any QMP client</b><span>socat, Python, CI scripts</span></div>
+</div></div>
+<div class="layer"><h3>Interfaces</h3><div class="items">
+<div class="chip"><b>QMP socket</b><span>qom-get, qom-set, qom-list-get, stop, cont, system_reset, object-add</span></div>
+<div class="chip"><b>Serial socket</b><span>USART0 through -chardev</span></div>
+<div class="chip"><b>EEPROM image</b><span>1 KiB raw file, persists across runs</span></div>
+<div class="chip"><b>qemu.log</b><span>-d guest_errors,unimp,invalid_mem</span></div>
+</div></div>
+<div class="layer"><h3>QOM objects</h3><div class="items">
+<div class="chip"><b>/machine/mcu</b><span>cpu, gpiob/c/d, timer0..2, adc, eeprom, wdt, usart0, power0</span></div>
+<div class="chip"><b>/machine/charger</b><span>supply, power path, sense network, battery, faults, observables</span></div>
+<div class="chip"><b>/objects/battery*</b><span>li-ion-battery-ecm and -tremblay, hot-pluggable (being built)</span></div>
+</div></div>
+<div class="layer"><h3>Time base</h3><div class="items">
+<div class="chip"><b>-icount shift=6,sleep=off</b><span>64 ns per instruction, about 15.6 MIPS, deterministic. About 2.5 times real time on a desktop.</span></div>
+<div class="chip"><b>Board integration</b><span>Lazy, in steps of at most 1 ms, averaged over each PWM period</span></div>
+</div></div>
+</div>
+</div></section>
+
+<section id="properties" class="band"><div class="wrap">
+<h2>Every parameter is a property, at start-up or at run time</h2>
+<p>Set any of them at start-up with <code>-global li-charger-board.&lt;name&gt;=&lt;value&gt;</code>, or while running with QMP <code>qom-set</code> on <code>/machine/charger</code>. Writable observables reset their counters or set the battery's state.</p>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Kind</th><th>Properties</th></tr></thead>
+<tbody>
+<tr><td>Supply and power path</td><td class="mono">supply-voltage, supply-resistance, supply-current-limit, fet-rds-on, diode-vf, diode-resistance, shunt-resistance, wire-resistance, output-capacitance</td></tr>
+<tr><td>Sense network</td><td class="mono">divider-top, divider-bottom, a0-capacitance, a1-resistance, a1-capacitance, mcu-pullup, vcc</td></tr>
+<tr><td>Battery</td><td class="mono">battery-cells, battery-capacity (Ah per cell), battery-r0, battery-r1, battery-c1, battery-load-current, battery-ocv-offset</td></tr>
+<tr><td>Faults (bool)</td><td class="mono">battery-connected, output-short, gate-pullup-on</td></tr>
+<tr><td>Observables</td><td class="mono">time, gate-duty, gate-on-time, battery-soc, battery-ocv, battery-polarization, battery-voltage, battery-current, on-current, supply-current, charge, v1, v2, adc0-voltage, adc1-voltage, max-cell-voltage, max-current, led, led-toggles, led-history, gate-history</td></tr>
+<tr><td>MCU devices</td><td class="mono">avr-adc.noise-lsb, avr-adc.aref-uv, avr-eeprom.drive, /machine/mcu/wdt reset-count</td></tr>
+</tbody></table></div>
+<p class="meta"><code>led-history</code> and <code>gate-history</code> hold the last 128 changes as <code>t_ns:value</code>.</p>
+</div></section>
+
+<section id="setup" class="band"><div class="wrap">
+<h2>Setup: one install, one make, one command line</h2>
+<h3>1. Host packages (Debian 13)</h3>
+<div class="code"><pre id="c1">sudo apt install build-essential ninja-build meson pkg-config libglib2.0-dev python3-venv \
+  gcc-avr binutils-avr avr-libc arduino-core-avr python3 python3-pytest make socat</pre><button class="copy" data-for="c1" type="button">Copy</button></div>
+<p><code>python3-pytest-xdist</code> is optional and runs the suite in parallel. <code>arduino-core-avr</code> is needed only for the reference firmware.</p>
+<h3>2. Build QEMU and the reference firmware, then run the suite</h3>
+<div class="code"><pre id="c2">make            # QEMU v11.1.4 + qemu-patches/, reference firmware
+make test       # regression suite, about 1 min with xdist
+make patch      # re-export the QEMU patch after changing third_party/qemu</pre><button class="copy" data-for="c2" type="button">Copy</button></div>
+<h3>3. Run your own firmware</h3>
+<div class="code"><pre id="c3">head -c 1024 /dev/zero | tr '\0' '\377' &gt; eeprom.bin     # blank EEPROM, optional
+third_party/qemu/build/qemu-system-avr -M li-charger -bios your-firmware.elf \
+  -display none -monitor none -icount shift=6,sleep=off \
+  -chardev socket,id=ser0,path=/tmp/lc-serial.sock,server=on,wait=off -serial chardev:ser0 \
+  -qmp unix:/tmp/lc-qmp.sock,server=on,wait=off \
+  -drive if=none,id=eeprom,format=raw,file=eeprom.bin -global avr-eeprom.drive=eeprom \
+  -global li-charger-board.battery-cells=2 -global li-charger-board.battery-soc=0.3 \
+  -d guest_errors,unimp,invalid_mem -D qemu.log</pre><button class="copy" data-for="c3" type="button">Copy</button></div>
+<h3>4. Talk to it</h3>
+<div class="code"><pre id="c4">socat - UNIX-CONNECT:/tmp/lc-serial.sock          # the firmware's serial port
+socat - UNIX-CONNECT:/tmp/lc-qmp.sock             # then, one per line:
+{"execute": "qmp_capabilities"}
+{"execute": "qom-get", "arguments": {"path": "/machine/charger", "property": "battery-current"}}
+{"execute": "qom-set", "arguments": {"path": "/machine/charger", "property": "output-short", "value": true}}
+{"execute": "system_reset"}</pre><button class="copy" data-for="c4" type="button">Copy</button></div>
+<h3>What a firmware must do to run here</h3>
+<ol class="steps">
+<li>Build for the ATmega328P at 16 MHz, linked at flash address 0. <code>-bios</code> takes an ELF or a raw binary. Fuses, lock bits and a bootloader section are not modelled.</li>
+<li>Use only modelled peripherals (the memory map above). Anything else is logged and fails the harness.</li>
+<li>Select the internal 1.1 V reference for the sense channels, or rescale for AVcc. Nothing drives AREF.</li>
+<li>Drive the gate from Timer1 channel A; the board ignores other PWM sources for Q1. Keep D9's pull-up off at boot unless you want Q1 on.</li>
+<li>Any baud rate the USART can generate works; frame timing is real.</li>
+</ol>
+</div></section>
+
+<section id="fidelity" class="band"><div class="wrap">
+<h2>Good for control logic and fault handling, not for ripple, EMC or cycle timing</h2>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Aspect</th><th>Modelled</th><th>Not modelled</th></tr></thead>
+<tbody>
+<tr><td>Power stage</td><td>Averaged per PWM period, adapter current limit, output capacitance hold</td><td>Ripple, switching losses, MOSFET temperature</td></tr>
+<tr><td>Sense chain</td><td>Dividers, RC filters, pull-up disturbance, ADC timing, optional noise</td><td>Component tolerance and drift (set by property instead)</td></tr>
+<tr><td>Battery</td><td>OCV(SoC), R0, one RC pair, capacity, load, faults</td><td>Temperature, ageing, cell imbalance (coming with the battery objects)</td></tr>
+<tr><td>MCU</td><td>GPIO, timers, ADC, EEPROM, watchdog, USART, reset</td><td>INT0/1, pin change, comparator, TWI, SPI, sleep control, CLKPR, OCR double buffering, timer input capture, asynchronous Timer2</td></tr>
+<tr><td>Timing</td><td>Deterministic virtual time, peripheral timing in clock cycles</td><td>Instruction cycle counts: every instruction takes 64 ns</td></tr>
+<tr><td>Supply</td><td>Ideal MCU supply</td><td>Brown-out, supply noise, ESD and EMC</td></tr>
+</tbody></table></div>
+<p class="meta">The li-charger reference firmware passes the regression suite on this model: 22 passed, 1 skipped, 3 expected failures that document firmware defects.</p>
+</div></section>
+
+<script>
+{
+  const v=[["RESET","ok"],["INT0","un"],["INT1","un"],["PCINT0","un"],["PCINT1","un"],["PCINT2","un"],["WDT","ok"],["TIMER2 COMPA","ok"],["TIMER2 COMPB","ok"],["TIMER2 OVF","ok"],["TIMER1 CAPT","stub"],["TIMER1 COMPA","ok"],["TIMER1 COMPB","ok"],["TIMER1 OVF","ok"],["TIMER0 COMPA","ok"],["TIMER0 COMPB","ok"],["TIMER0 OVF","ok"],["SPI STC","un"],["USART RX","ok"],["USART UDRE","ok"],["USART TX","ok"],["ADC","ok"],["EE READY","ok"],["ANALOG COMP","un"],["TWI","un"],["SPM READY","un"]];
+  const label={ok:"modelled",un:"not modelled",stub:"never fires"};
+  const tb=document.getElementById("vec");
+  tb.innerHTML=v.map((r,i)=>`<tr><td class="n">${i+1}</td><td class="n mono">0x${(i*4).toString(16).padStart(4,"0").toUpperCase()}</td><td>${r[0]}</td><td><span class="tag ${r[1]}">${label[r[1]]}</span></td></tr>`).join("");
+  const lab=()=>{for(const c of document.querySelectorAll(".stack td:not([data-l])")){let i=0,p=c;while((p=p.previousElementSibling))i+=p.colSpan;c.dataset.l=c.closest("table").rows[0].cells[i]?.textContent||""}};
+  lab();
+  for(const b of document.querySelectorAll(".copy")){
+    b.addEventListener("click",async()=>{
+      const t=document.getElementById(b.dataset.for).textContent;
+      try{await navigator.clipboard.writeText(t);b.textContent="Copied"}catch(e){b.textContent="Select and copy"}
+      setTimeout(()=>{b.textContent="Copy"},1600);
+    });
+  }
+}
+</script>
+</body>
+</html>

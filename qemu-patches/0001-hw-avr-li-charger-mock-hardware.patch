@@ -1,0 +1,5369 @@
+From: li-charger mock hardware
+Subject: [PATCH] hw/avr: ATmega328P peripherals and the li-charger board
+
+Mock hardware for regression testing the li-charger firmware
+(https://github.com/microfarad-de/li-charger) on QEMU v11.1.4:
+
+* target/avr: interrupt acknowledge GPIOs ("int-ack"), so level/flag
+  based peripherals can clear their flags when the CPU vectors, and a
+  "wdr" GPIO pulsed by the WDR instruction.
+* atmega: register the CPU for system reset; before, a watchdog or
+  system_reset reset the peripherals but left the CPU running.
+* avr-gpio: PIN/DDR/PORT with PINx toggling, pull-up and output-enable
+  outputs.
+* avr-timer: replaces avr-timer16; 8 and 16 bit timers with all WGM
+  modes, output compare duty cycle API for PWM consumers.
+* avr-adc: 10 bit ADC with reference selection, timing, ADLAR, data lock,
+  noise injection and an analog input callback.
+* avr-eeprom: timed EEMPE/EEPE writes, block backend ("drive") for
+  persistence.
+* avr-wdt: watchdog with WDCE sequence, interrupt and reset modes, MCUSR.
+* avr-usart: frame timing for TX (buffer + shift register) and RX.
+* li-charger machine: ATmega328P at 16 MHz plus a board model of the
+  power stage, sense network and Li-ion battery, all exposed as QOM
+  properties under /machine/charger.
+
+---
+ hw/adc/Kconfig                 |   3 +
+ hw/adc/avr_adc.c               | 493 ++++++++++++++++++++++++
+ hw/adc/meson.build             |   1 +
+ hw/adc/trace-events            |   5 +
+ hw/avr/Kconfig                 |  13 +-
+ hw/avr/atmega.c                | 141 +++++--
+ hw/avr/atmega.h                |  13 +-
+ hw/avr/li_charger.c            | 131 +++++++
+ hw/avr/li_charger_board.c      | 851 ++++++++++++++++++++++++++++++++++++++++
+ hw/avr/li_charger_board.h      | 104 +++++
+ hw/avr/meson.build             |   1 +
+ hw/char/avr_usart.c            | 120 +++++-
+ hw/gpio/Kconfig                |   3 +
+ hw/gpio/avr_gpio.c             | 216 +++++++++++
+ hw/gpio/meson.build            |   1 +
+ hw/gpio/trace-events           |   4 +
+ hw/nvram/Kconfig               |   3 +
+ hw/nvram/avr_eeprom.c          | 349 +++++++++++++++++
+ hw/nvram/meson.build           |   1 +
+ hw/nvram/trace-events          |   5 +
+ hw/timer/Kconfig               |   2 +-
+ hw/timer/avr_timer.c           | 852 +++++++++++++++++++++++++++++++++++++++++
+ hw/timer/avr_timer16.c         | 620 ------------------------------
+ hw/timer/meson.build           |   2 +-
+ hw/timer/trace-events          |  16 +-
+ hw/watchdog/Kconfig            |   3 +
+ hw/watchdog/avr_wdt.c          | 340 ++++++++++++++++
+ hw/watchdog/meson.build        |   1 +
+ hw/watchdog/trace-events       |   6 +
+ include/hw/adc/avr_adc.h       |  70 ++++
+ include/hw/char/avr_usart.h    |  15 +
+ include/hw/gpio/avr_gpio.h     |  57 +++
+ include/hw/nvram/avr_eeprom.h  |  50 +++
+ include/hw/timer/avr_timer.h   |  93 +++++
+ include/hw/timer/avr_timer16.h |  93 -----
+ include/hw/watchdog/avr_wdt.h  |  43 +++
+ target/avr/cpu.c               |   6 +
+ target/avr/cpu.h               |  12 +
+ target/avr/helper.c            |  14 +-
+ target/avr/translate.c         |   2 +
+ 40 files changed, 3986 insertions(+), 769 deletions(-)
+
+diff --git a/hw/adc/Kconfig b/hw/adc/Kconfig
+index 25d2229..9803482 100644
+--- a/hw/adc/Kconfig
++++ b/hw/adc/Kconfig
+@@ -1,2 +1,5 @@
+ config STM32F2XX_ADC
+     bool
++
++config AVR_ADC
++    bool
+diff --git a/hw/adc/avr_adc.c b/hw/adc/avr_adc.c
+new file mode 100644
+index 0000000..926202b
+--- /dev/null
++++ b/hw/adc/avr_adc.c
+@@ -0,0 +1,493 @@
++/*
++ * AVR (ATmega) 10-bit successive approximation ADC
++ *
++ * Models ADMUX / ADCSRA / ADCSRB / ADCL / ADCH / DIDRn with:
++ *
++ *  - single and free running conversions with datasheet timing
++ *    (13 ADC clocks, 13.5 when auto triggered, 25 for the first one after
++ *    enabling), ADSC busy flag, ADIF / ADIE interrupt (cleared on
++ *    vectoring via the "int-ack" GPIO input)
++ *  - polled conversions complete lazily, when software reads ADCSRA or
++ *    the data registers after the conversion time has elapsed; a QEMU
++ *    timer is only armed for interrupt driven or free running operation.
++ *    This keeps firmware that busy-polls ADSC cheap to emulate.  The input
++ *    is sampled at completion rather than at the sample-and-hold instant
++ *    (1.5 ADC clocks after the start).
++ *  - AREF / AVCC / internal bandgap reference selection, ADLAR
++ *  - the ADCL-then-ADCH read lock: while locked, results are discarded
++ *  - analog inputs supplied by a board callback (avr_adc_set_input_source())
++ *    or, without one, by the "input-uv[N]" properties (qom-set friendly)
++ *  - optional deterministic uniform noise on the results ("noise-lsb")
++ *
++ * Differential channels with gain and auto trigger sources other than free
++ * running are not modelled.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qapi/visitor.h"
++#include "qemu/host-utils.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/adc/avr_adc.h"
++#include "migration/vmstate.h"
++#include "trace.h"
++
++#define ADC_ADCL    0x0
++#define ADC_ADCH    0x1
++#define ADC_ADCSRA  0x2
++#define ADC_ADCSRB  0x3
++#define ADC_ADMUX   0x4
++#define ADC_DIDR0   0x6
++#define ADC_DIDR1   0x7
++#define ADC_IOSIZE  0x8
++
++#define ADCSRA_ADPS     0x07
++#define ADCSRA_ADIE     BIT(3)
++#define ADCSRA_ADIF     BIT(4)
++#define ADCSRA_ADATE    BIT(5)
++#define ADCSRA_ADSC     BIT(6)
++#define ADCSRA_ADEN     BIT(7)
++
++#define ADCSRB_ADTS     0x07
++
++#define ADMUX_MUX       0x0f
++#define ADMUX_ADLAR     BIT(5)
++#define ADMUX_REFS      0xc0
++#define REFS_AREF       0x00
++#define REFS_AVCC       0x40
++#define REFS_INTERNAL   0xc0
++
++#define ADC_MAX         1023
++
++static unsigned avr_adc_prescaler(AVRAdcState *s)
++{
++    unsigned adps = s->adcsra & ADCSRA_ADPS;
++
++    return adps ? 1u << adps : 2;
++}
++
++/* Virtual time of @half_clocks ADC half-cycles from now */
++static int64_t avr_adc_time_after(AVRAdcState *s, unsigned half_clocks)
++{
++    uint64_t cycles = (uint64_t)half_clocks * avr_adc_prescaler(s) / 2;
++
++    return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++           muldiv64(cycles, NANOSECONDS_PER_SECOND, s->cpu_freq_hz);
++}
++
++static void avr_adc_update_irq(AVRAdcState *s)
++{
++    qemu_set_irq(s->irq, (s->adcsra & ADCSRA_ADIF) &&
++                         (s->adcsra & ADCSRA_ADIE));
++}
++
++static uint32_t avr_adc_input_uv(AVRAdcState *s, unsigned channel)
++{
++    switch (channel) {
++    case 0 ... 7:
++        if (s->input_fn) {
++            return s->input_fn(s->input_opaque, channel);
++        }
++        return s->input_uv[channel];
++    case 8:
++        /* Temperature sensor: ~314 mV at 25 degC per datasheet */
++        return s->input_fn ? s->input_fn(s->input_opaque, channel)
++                           : s->input_uv[channel] ?: 314000;
++    case 14:
++        return s->vbg_uv;
++    case 15:
++    default:
++        return 0;
++    }
++}
++
++static uint32_t avr_adc_reference_uv(AVRAdcState *s, uint8_t admux)
++{
++    switch (admux & ADMUX_REFS) {
++    case REFS_AVCC:
++        return s->avcc_uv;
++    case REFS_INTERNAL:
++        return s->vbg_uv;
++    case REFS_AREF:
++        return s->aref_uv;
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR, "%s: reserved reference selected\n",
++                      __func__);
++        return 0;
++    }
++}
++
++static uint32_t avr_adc_next_random(AVRAdcState *s)
++{
++    /* xorshift32: deterministic for a given seed, good enough for noise */
++    uint32_t x = s->rng ? s->rng : 0x9e3779b9;
++
++    x ^= x << 13;
++    x ^= x >> 17;
++    x ^= x << 5;
++    s->rng = x;
++    return x;
++}
++
++static void avr_adc_sample(AVRAdcState *s)
++{
++    unsigned channel = s->conv_admux & ADMUX_MUX;
++    uint32_t vin = avr_adc_input_uv(s, channel);
++    uint32_t vref = avr_adc_reference_uv(s, s->conv_admux);
++    int64_t result;
++
++    if (!vref) {
++        result = vin ? ADC_MAX : 0;
++    } else {
++        /* ADC = Vin * 1024 / Vref, clamped to the 10-bit range */
++        result = ((uint64_t)vin * 1024) / vref;
++    }
++    if (s->noise_lsb) {
++        uint32_t span = 2 * s->noise_lsb + 1;
++
++        result += (int64_t)(avr_adc_next_random(s) % span) - s->noise_lsb;
++    }
++    s->sample = MAX(0, MIN(result, ADC_MAX));
++    trace_avr_adc_sample(channel, vin, vref, s->sample);
++}
++
++static bool avr_adc_needs_timer(AVRAdcState *s)
++{
++    return s->adcsra & (ADCSRA_ADIE | ADCSRA_ADATE);
++}
++
++static void avr_adc_arm_timer(AVRAdcState *s)
++{
++    if (s->converting && avr_adc_needs_timer(s)) {
++        timer_mod(s->timer, s->conv_end_ns);
++    } else {
++        timer_del(s->timer);
++    }
++}
++
++static void avr_adc_start(AVRAdcState *s, bool auto_triggered)
++{
++    /* 25 ADC clocks for the first conversion, 13.5 auto triggered, else 13 */
++    unsigned half_clocks = s->first ? 50 : (auto_triggered ? 27 : 26);
++
++    s->converting = true;
++    s->conv_admux = s->admux;
++    s->adcsra |= ADCSRA_ADSC;
++    s->conv_end_ns = avr_adc_time_after(s, half_clocks);
++    avr_adc_arm_timer(s);
++}
++
++static void avr_adc_stop(AVRAdcState *s)
++{
++    s->converting = false;
++    s->adcsra &= ~ADCSRA_ADSC;
++    timer_del(s->timer);
++}
++
++static void avr_adc_complete(AVRAdcState *s)
++{
++    avr_adc_sample(s);
++    s->first = false;
++    s->conversions++;
++    if (!s->data_locked) {
++        s->data = (s->conv_admux & ADMUX_ADLAR) ? s->sample << 6 : s->sample;
++    }
++    s->adcsra |= ADCSRA_ADIF;
++    avr_adc_update_irq(s);
++
++    if ((s->adcsra & ADCSRA_ADATE) && !(s->adcsrb & ADCSRB_ADTS)) {
++        /* Free running: the next conversion starts immediately */
++        avr_adc_start(s, true);
++    } else {
++        avr_adc_stop(s);
++    }
++}
++
++/* Complete the conversion in progress if its time has come */
++static void avr_adc_poll(AVRAdcState *s)
++{
++    if (s->converting &&
++        qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >= s->conv_end_ns) {
++        avr_adc_complete(s);
++    }
++}
++
++static void avr_adc_timer_cb(void *opaque)
++{
++    avr_adc_poll(opaque);
++}
++
++static uint64_t avr_adc_read(void *opaque, hwaddr offset, unsigned size)
++{
++    AVRAdcState *s = opaque;
++    uint8_t val = 0;
++
++    avr_adc_poll(s);
++    switch (offset) {
++    case ADC_ADCL:
++        val = s->data;
++        s->data_locked = true;
++        break;
++    case ADC_ADCH:
++        val = s->data >> 8;
++        s->data_locked = false;
++        break;
++    case ADC_ADCSRA:
++        val = s->adcsra;
++        break;
++    case ADC_ADCSRB:
++        val = s->adcsrb;
++        break;
++    case ADC_ADMUX:
++        val = s->admux;
++        break;
++    case ADC_DIDR0:
++        val = s->didr0;
++        break;
++    case ADC_DIDR1:
++        val = s->didr1;
++        break;
++    default:
++        break;
++    }
++    trace_avr_adc_read(offset, val);
++    return val;
++}
++
++static void avr_adc_write_adcsra(AVRAdcState *s, uint8_t val)
++{
++    bool was_enabled = s->adcsra & ADCSRA_ADEN;
++    bool start = val & ADCSRA_ADSC;
++
++    /* ADIF is cleared by writing one; ADSC cannot be cleared by software */
++    if (val & ADCSRA_ADIF) {
++        s->adcsra &= ~ADCSRA_ADIF;
++    }
++    s->adcsra = (s->adcsra & (ADCSRA_ADIF | ADCSRA_ADSC)) |
++                (val & ~(ADCSRA_ADIF | ADCSRA_ADSC));
++
++    if (!(s->adcsra & ADCSRA_ADEN)) {
++        /* Disabling the ADC aborts any conversion in progress */
++        avr_adc_stop(s);
++    } else {
++        if (!was_enabled) {
++            s->first = true;
++        }
++        if (start && !s->converting && s->enabled) {
++            avr_adc_start(s, false);
++        } else {
++            /* ADIE / ADATE may have changed */
++            avr_adc_arm_timer(s);
++        }
++    }
++    avr_adc_update_irq(s);
++}
++
++static void avr_adc_write(void *opaque, hwaddr offset, uint64_t value,
++                          unsigned size)
++{
++    AVRAdcState *s = opaque;
++    uint8_t val = value;
++
++    trace_avr_adc_write(offset, val);
++    avr_adc_poll(s);
++    switch (offset) {
++    case ADC_ADCSRA:
++        avr_adc_write_adcsra(s, val);
++        break;
++    case ADC_ADCSRB:
++        s->adcsrb = val & 0x47;
++        if ((val & ADCSRB_ADTS) && (s->adcsra & ADCSRA_ADATE)) {
++            qemu_log_mask(LOG_UNIMP, "%s: auto trigger source %d unsupported\n",
++                          __func__, val & ADCSRB_ADTS);
++        }
++        break;
++    case ADC_ADMUX:
++        s->admux = val & ~0x10;
++        if ((val & ADMUX_MUX) > 8 && (val & ADMUX_MUX) < 14) {
++            qemu_log_mask(LOG_UNIMP, "%s: MUX setting %d unsupported\n",
++                          __func__, val & ADMUX_MUX);
++        }
++        break;
++    case ADC_DIDR0:
++        s->didr0 = val;
++        break;
++    case ADC_DIDR1:
++        s->didr1 = val & 0x3;
++        break;
++    default:
++        /* ADCL/ADCH are read-only */
++        break;
++    }
++}
++
++static void avr_adc_int_ack(void *opaque, int irq, int level)
++{
++    AVRAdcState *s = opaque;
++
++    if (level) {
++        /* ADIF is cleared in hardware when the vector is executed */
++        s->adcsra &= ~ADCSRA_ADIF;
++        avr_adc_update_irq(s);
++    }
++}
++
++static void avr_adc_power_reduction(void *opaque, int irq, int level)
++{
++    AVRAdcState *s = opaque;
++
++    s->enabled = !level;
++    if (!s->enabled) {
++        avr_adc_stop(s);
++    }
++}
++
++void avr_adc_set_input_source(AVRAdcState *s, AVRAdcInputFn fn, void *opaque)
++{
++    s->input_fn = fn;
++    s->input_opaque = opaque;
++}
++
++static void avr_adc_reset(DeviceState *dev)
++{
++    AVRAdcState *s = AVR_ADC(dev);
++
++    avr_adc_stop(s);
++    s->data = 0;
++    s->adcsra = 0;
++    s->adcsrb = 0;
++    s->admux = 0;
++    s->didr0 = 0;
++    s->didr1 = 0;
++    s->data_locked = false;
++    s->first = true;
++    s->rng = s->noise_seed;
++    avr_adc_update_irq(s);
++}
++
++static const MemoryRegionOps avr_adc_ops = {
++    .read = avr_adc_read,
++    .write = avr_adc_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 1, .max_access_size = 1 },
++};
++
++static void avr_adc_get_input(Object *obj, Visitor *v, const char *name,
++                              void *opaque, Error **errp);
++static void avr_adc_set_input(Object *obj, Visitor *v, const char *name,
++                              void *opaque, Error **errp);
++
++static void avr_adc_init(Object *obj)
++{
++    AVRAdcState *s = AVR_ADC(obj);
++
++    memory_region_init_io(&s->mmio, obj, &avr_adc_ops, s, TYPE_AVR_ADC,
++                          ADC_IOSIZE);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->mmio);
++    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
++    qdev_init_gpio_in(DEVICE(obj), avr_adc_power_reduction, 1);
++    qdev_init_gpio_in_named(DEVICE(obj), avr_adc_int_ack, "int-ack", 1);
++    s->enabled = true;
++
++    /* Runtime-settable inputs, used when no board input source is set */
++    for (uintptr_t ch = 0; ch <= 8; ch++) {
++        g_autofree char *name = g_strdup_printf("input-uv[%u]", (unsigned)ch);
++
++        object_property_add(obj, name, "uint32", avr_adc_get_input,
++                            avr_adc_set_input, NULL, (void *)ch);
++    }
++}
++
++
++static void avr_adc_realize(DeviceState *dev, Error **errp)
++{
++    AVRAdcState *s = AVR_ADC(dev);
++
++    if (!s->cpu_freq_hz || s->cpu_freq_hz > UINT32_MAX) {
++        error_setg(errp, "avr-adc: invalid cpu-frequency-hz");
++        return;
++    }
++    s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, avr_adc_timer_cb, s);
++}
++
++static const VMStateDescription vmstate_avr_adc = {
++    .name = TYPE_AVR_ADC,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_BOOL(enabled, AVRAdcState),
++        VMSTATE_UINT16(data, AVRAdcState),
++        VMSTATE_UINT8(adcsra, AVRAdcState),
++        VMSTATE_UINT8(adcsrb, AVRAdcState),
++        VMSTATE_UINT8(admux, AVRAdcState),
++        VMSTATE_UINT8(didr0, AVRAdcState),
++        VMSTATE_UINT8(didr1, AVRAdcState),
++        VMSTATE_BOOL(data_locked, AVRAdcState),
++        VMSTATE_BOOL(converting, AVRAdcState),
++        VMSTATE_INT64(conv_end_ns, AVRAdcState),
++        VMSTATE_BOOL(first, AVRAdcState),
++        VMSTATE_UINT8(conv_admux, AVRAdcState),
++        VMSTATE_UINT16(sample, AVRAdcState),
++        VMSTATE_UINT32(rng, AVRAdcState),
++        VMSTATE_UINT64(conversions, AVRAdcState),
++        VMSTATE_TIMER_PTR(timer, AVRAdcState),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const Property avr_adc_properties[] = {
++    DEFINE_PROP_UINT64("cpu-frequency-hz", AVRAdcState, cpu_freq_hz, 0),
++    DEFINE_PROP_UINT32("avcc-uv", AVRAdcState, avcc_uv, 5000000),
++    DEFINE_PROP_UINT32("aref-uv", AVRAdcState, aref_uv, 0),
++    DEFINE_PROP_UINT32("vbg-uv", AVRAdcState, vbg_uv, 1100000),
++    DEFINE_PROP_UINT32("noise-lsb", AVRAdcState, noise_lsb, 0),
++    DEFINE_PROP_UINT32("noise-seed", AVRAdcState, noise_seed, 1),
++};
++
++static void avr_adc_get_input(Object *obj, Visitor *v, const char *name,
++                              void *opaque, Error **errp)
++{
++    AVRAdcState *s = AVR_ADC(obj);
++    unsigned ch = (uintptr_t)opaque;
++
++    visit_type_uint32(v, name, &s->input_uv[ch], errp);
++}
++
++static void avr_adc_set_input(Object *obj, Visitor *v, const char *name,
++                              void *opaque, Error **errp)
++{
++    AVRAdcState *s = AVR_ADC(obj);
++    unsigned ch = (uintptr_t)opaque;
++
++    visit_type_uint32(v, name, &s->input_uv[ch], errp);
++}
++
++
++static void avr_adc_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    device_class_set_legacy_reset(dc, avr_adc_reset);
++    dc->realize = avr_adc_realize;
++    dc->vmsd = &vmstate_avr_adc;
++    device_class_set_props(dc, avr_adc_properties);
++    /* Reason: mapped at a fixed address inside the MCU */
++    dc->user_creatable = false;
++}
++
++static const TypeInfo avr_adc_types[] = {
++    {
++        .name          = TYPE_AVR_ADC,
++        .parent        = TYPE_SYS_BUS_DEVICE,
++        .instance_size = sizeof(AVRAdcState),
++        .instance_init = avr_adc_init,
++        .class_init    = avr_adc_class_init,
++    },
++};
++
++DEFINE_TYPES(avr_adc_types)
+diff --git a/hw/adc/meson.build b/hw/adc/meson.build
+index 7f7acc1..91d1623 100644
+--- a/hw/adc/meson.build
++++ b/hw/adc/meson.build
+@@ -2,3 +2,4 @@ system_ss.add(when: 'CONFIG_STM32F2XX_ADC', if_true: files('stm32f2xx_adc.c'))
+ system_ss.add(when: 'CONFIG_ASPEED_SOC', if_true: files('aspeed_adc.c'))
+ system_ss.add(when: 'CONFIG_NPCM7XX', if_true: files('npcm7xx_adc.c'))
+ system_ss.add(when: 'CONFIG_ZYNQ', if_true: files('zynq-xadc.c'))
++system_ss.add(when: 'CONFIG_AVR_ADC', if_true: files('avr_adc.c'))
+diff --git a/hw/adc/trace-events b/hw/adc/trace-events
+index 5a4c444..ca70f22 100644
+--- a/hw/adc/trace-events
++++ b/hw/adc/trace-events
+@@ -6,3 +6,8 @@ npcm7xx_adc_write(const char *id, uint64_t offset, uint32_t value) "%s offset: 0
+ 
+ aspeed_adc_engine_read(uint32_t engine_id, uint64_t addr, uint64_t value) "engine[%u] 0x%" PRIx64 " 0x%" PRIx64
+ aspeed_adc_engine_write(uint32_t engine_id, uint64_t addr, uint64_t value) "engine[%u] 0x%" PRIx64 " 0x%" PRIx64
++
++# avr_adc.c
++avr_adc_read(uint64_t offset, uint8_t value) "read offset:%" PRIu64 " value:0x%02x"
++avr_adc_write(uint64_t offset, uint8_t value) "write offset:%" PRIu64 " value:0x%02x"
++avr_adc_sample(unsigned channel, uint32_t vin_uv, uint32_t vref_uv, uint16_t result) "channel %u vin:%uuV vref:%uuV result:%u"
+diff --git a/hw/avr/Kconfig b/hw/avr/Kconfig
+index b29937b..ad2f149 100644
+--- a/hw/avr/Kconfig
++++ b/hw/avr/Kconfig
+@@ -1,8 +1,12 @@
+ config AVR_ATMEGA_MCU
+     bool
+-    select AVR_TIMER16
++    select AVR_ADC
++    select AVR_EEPROM
++    select AVR_GPIO
++    select AVR_TIMER
+     select AVR_USART
+     select AVR_POWER
++    select AVR_WDT
+ 
+ config ARDUINO
+     bool
+@@ -10,3 +14,10 @@ config ARDUINO
+     depends on AVR
+     select AVR_ATMEGA_MCU
+     select UNIMP
++
++config LI_CHARGER
++    bool
++    default y
++    depends on AVR
++    select AVR_ATMEGA_MCU
++    select UNIMP
+diff --git a/hw/avr/atmega.c b/hw/avr/atmega.c
+index 280f613..8f812de 100644
+--- a/hw/avr/atmega.c
++++ b/hw/avr/atmega.c
+@@ -16,6 +16,7 @@
+ #include "system/memory.h"
+ #include "system/address-spaces.h"
+ #include "system/system.h"
++#include "system/reset.h"
+ #include "hw/core/qdev-properties.h"
+ #include "hw/core/sysbus.h"
+ #include "qom/object.h"
+@@ -29,6 +30,7 @@ enum AtmegaPeripheral {
+     GPIOG, GPIOH, GPIOI, GPIOJ, GPIOK, GPIOL,
+     USART0, USART1, USART2, USART3,
+     TIMER0, TIMER1, TIMER2, TIMER3, TIMER4, TIMER5,
++    ADC, EEPROM, WDT,
+     PERIFMAX
+ };
+ 
+@@ -45,8 +47,12 @@ typedef struct {
+     uint16_t intmask_addr;
+     uint16_t intflag_addr;
+     bool is_timer16;
++    bool has_occ;   /* 16-bit timer with a third output compare channel */
+ } peripheral_cfg;
+ 
++/* MCU status register, home of the reset cause flags */
++#define MCUSR_ADDR  0x54
++
+ struct AtmegaMcuClass {
+     /*< private >*/
+     SysBusDeviceClass parent_class;
+@@ -69,6 +75,9 @@ DECLARE_CLASS_CHECKERS(AtmegaMcuClass, ATMEGA_MCU,
+ 
+ static const peripheral_cfg dev168_328[PERIFMAX] = {
+     [USART0]        = {  0xc0, POWER0, 1 },
++    [ADC]           = {  0x78, POWER0, 0 },
++    [WDT]           = {  0x60 },
++    [EEPROM]        = {  0x3f },
+     [TIMER2]        = {  0xb0, POWER0, 6, 0x70, 0x37, false },
+     [TIMER1]        = {  0x80, POWER0, 3, 0x6f, 0x36, true },
+     [POWER0]        = {  0x64 },
+@@ -78,7 +87,7 @@ static const peripheral_cfg dev168_328[PERIFMAX] = {
+     [GPIOB]         = {  0x23 },
+ }, dev1280_2560[PERIFMAX] = {
+     [USART3]        = { 0x130, POWER1, 2 },
+-    [TIMER5]        = { 0x120, POWER1, 5, 0x73, 0x3a, true },
++    [TIMER5]        = { 0x120, POWER1, 5, 0x73, 0x3a, true, true },
+     [GPIOL]         = { 0x109 },
+     [GPIOK]         = { 0x106 },
+     [GPIOJ]         = { 0x103 },
+@@ -87,9 +96,12 @@ static const peripheral_cfg dev168_328[PERIFMAX] = {
+     [USART1]        = {  0xc8, POWER1, 0 },
+     [USART0]        = {  0xc0, POWER0, 1 },
+     [TIMER2]        = {  0xb0, POWER0, 6, 0x70, 0x37, false }, /* TODO async */
+-    [TIMER4]        = {  0xa0, POWER1, 4, 0x72, 0x39, true },
+-    [TIMER3]        = {  0x90, POWER1, 3, 0x71, 0x38, true },
+-    [TIMER1]        = {  0x80, POWER0, 3, 0x6f, 0x36, true },
++    [TIMER4]        = {  0xa0, POWER1, 4, 0x72, 0x39, true, true },
++    [TIMER3]        = {  0x90, POWER1, 3, 0x71, 0x38, true, true },
++    [TIMER1]        = {  0x80, POWER0, 3, 0x6f, 0x36, true, true },
++    [ADC]           = {  0x78, POWER0, 0 },
++    [WDT]           = {  0x60 },
++    [EEPROM]        = {  0x3f },
+     [POWER1]        = {  0x65 },
+     [POWER0]        = {  0x64 },
+     [TIMER0]        = {  0x44, POWER0, 5, 0x6e, 0x35, false },
+@@ -119,6 +131,7 @@ enum AtmegaIrq {
+         TIMER4_COMPC_IRQ, TIMER4_OVF_IRQ,
+     TIMER5_CAPT_IRQ, TIMER5_COMPA_IRQ, TIMER5_COMPB_IRQ,
+         TIMER5_COMPC_IRQ, TIMER5_OVF_IRQ,
++    WDT_IRQ, ADC_IRQ, EE_READY_IRQ,
+     IRQ_COUNT
+ };
+ 
+@@ -134,6 +147,9 @@ enum AtmegaIrq {
+ #define TIMER_OVF_IRQ(n)    (n * TIMER_IRQ_COUNT + TIMER0_OVF_IRQ)
+ 
+ static const uint8_t irq168_328[IRQ_COUNT] = {
++    [WDT_IRQ]               = 7,
++    [ADC_IRQ]               = 22,
++    [EE_READY_IRQ]          = 23,
+     [TIMER2_COMPA_IRQ]      = 8,
+     [TIMER2_COMPB_IRQ]      = 9,
+     [TIMER2_OVF_IRQ]        = 10,
+@@ -148,6 +164,9 @@ static const uint8_t irq168_328[IRQ_COUNT] = {
+     [USART0_DRE_IRQ]        = 20,
+     [USART0_TXC_IRQ]        = 21,
+ }, irq1280_2560[IRQ_COUNT] = {
++    [WDT_IRQ]               = 13,
++    [ADC_IRQ]               = 30,
++    [EE_READY_IRQ]          = 31,
+     [TIMER2_COMPA_IRQ]      = 14,
+     [TIMER2_COMPB_IRQ]      = 15,
+     [TIMER2_OVF_IRQ]        = 16,
+@@ -205,6 +224,27 @@ static void connect_peripheral_irq(const AtmegaMcuClass *k,
+     sysbus_connect_irq(dev, dev_irqn, qdev_get_gpio_in(cpu, cpu_irq));
+ }
+ 
++/*
++ * Like connect_peripheral_irq(), and also route the CPU's acknowledge line
++ * for that vector to the peripheral's "int-ack" GPIO input @ack_n, so the
++ * peripheral can clear its interrupt flag when the vector is taken.
++ */
++static void connect_peripheral_irq_ack(const AtmegaMcuClass *k,
++                                       SysBusDevice *dev, int dev_irqn,
++                                       DeviceState *cpu,
++                                       unsigned peripheral_index, int ack_n)
++{
++    int cpu_irq = k->irq[peripheral_index];
++
++    if (!cpu_irq) {
++        return;
++    }
++    connect_peripheral_irq(k, dev, dev_irqn, cpu, peripheral_index);
++    qdev_connect_gpio_out_named(cpu, "int-ack", cpu_irq - 2,
++                                qdev_get_gpio_in_named(DEVICE(dev), "int-ack",
++                                                       ack_n));
++}
++
+ static void connect_power_reduction_gpio(AtmegaMcuState *s,
+                                          const AtmegaMcuClass *k,
+                                          DeviceState *cpu,
+@@ -239,6 +279,11 @@ static void atmega_realize(DeviceState *dev, Error **errp)
+ 
+     qdev_realize(DEVICE(&s->cpu), NULL, &error_abort);
+     cpudev = DEVICE(&s->cpu);
++    /*
++     * The CPU is not on a bus, so the system reset (reset pin, watchdog,
++     * system_reset) does not reach it unless registered explicitly.
++     */
++    qemu_register_resettable(OBJECT(&s->cpu));
+ 
+     /*
+      * SRAM
+@@ -308,12 +353,18 @@ static void atmega_realize(DeviceState *dev, Error **errp)
+     /* GPIO */
+     for (i = 0; i < GPIO_MAX; i++) {
+         int idx = GPIO(i);
++        g_autofree char *port_name = g_strdup_printf("%c", 'A' + (char)i);
++
+         if (!mc->dev[idx].addr) {
+             continue;
+         }
+-        devname = g_strdup_printf("atmega-gpio-%c", 'a' + (char)i);
+-        create_unimplemented_device(devname,
+-                                    OFFSET_DATA + mc->dev[idx].addr, 3);
++        devname = g_strdup_printf("gpio%c", 'a' + (char)i);
++        object_initialize_child(OBJECT(dev), devname, &s->gpio[i],
++                                TYPE_AVR_GPIO);
++        qdev_prop_set_string(DEVICE(&s->gpio[i]), "port-name", port_name);
++        sbd = SYS_BUS_DEVICE(&s->gpio[i]);
++        sysbus_realize(sbd, &error_abort);
++        sysbus_mmio_map(sbd, 0, OFFSET_DATA + mc->dev[idx].addr);
+         g_free(devname);
+     }
+ 
+@@ -327,6 +378,8 @@ static void atmega_realize(DeviceState *dev, Error **errp)
+         object_initialize_child(OBJECT(dev), devname, &s->usart[i],
+                                 TYPE_AVR_USART);
+         qdev_prop_set_chr(DEVICE(&s->usart[i]), "chardev", serial_hd(i));
++        object_property_set_uint(OBJECT(&s->usart[i]), "cpu-frequency-hz",
++                                 s->xtal_freq_hz, &error_abort);
+         sbd = SYS_BUS_DEVICE(&s->usart[i]);
+         sysbus_realize(sbd, &error_abort);
+         sysbus_mmio_map(sbd, 0, OFFSET_DATA + mc->dev[USART(i)].addr);
+@@ -343,20 +396,16 @@ static void atmega_realize(DeviceState *dev, Error **errp)
+         if (!mc->dev[idx].addr) {
+             continue;
+         }
+-        if (!mc->dev[idx].is_timer16) {
+-            create_unimplemented_device("avr-timer8",
+-                                        OFFSET_DATA + mc->dev[idx].addr, 5);
+-            create_unimplemented_device("avr-timer8-intmask",
+-                                        OFFSET_DATA
+-                                        + mc->dev[idx].intmask_addr, 1);
+-            create_unimplemented_device("avr-timer8-intflag",
+-                                        OFFSET_DATA
+-                                        + mc->dev[idx].intflag_addr, 1);
+-            continue;
+-        }
+         devname = g_strdup_printf("timer%zu", i);
+         object_initialize_child(OBJECT(dev), devname, &s->timer[i],
+-                                TYPE_AVR_TIMER16);
++                                TYPE_AVR_TIMER);
++        qdev_prop_set_uint8(DEVICE(&s->timer[i]), "id", i);
++        qdev_prop_set_uint8(DEVICE(&s->timer[i]), "width",
++                            mc->dev[idx].is_timer16 ? 16 : 8);
++        qdev_prop_set_uint8(DEVICE(&s->timer[i]), "oc-channels",
++                            mc->dev[idx].has_occ ? 3 : 2);
++        /* Timer/Counter2 has its own clock select table */
++        qdev_prop_set_bit(DEVICE(&s->timer[i]), "timer2-prescaler", i == 2);
+         object_property_set_uint(OBJECT(&s->timer[i]), "cpu-frequency-hz",
+                                  s->xtal_freq_hz, &error_abort);
+         sbd = SYS_BUS_DEVICE(&s->timer[i]);
+@@ -364,21 +413,59 @@ static void atmega_realize(DeviceState *dev, Error **errp)
+         sysbus_mmio_map(sbd, 0, OFFSET_DATA + mc->dev[idx].addr);
+         sysbus_mmio_map(sbd, 1, OFFSET_DATA + mc->dev[idx].intmask_addr);
+         sysbus_mmio_map(sbd, 2, OFFSET_DATA + mc->dev[idx].intflag_addr);
+-        connect_peripheral_irq(mc, sbd, 0, cpudev, TIMER_CAPT_IRQ(i));
+-        connect_peripheral_irq(mc, sbd, 1, cpudev, TIMER_COMPA_IRQ(i));
+-        connect_peripheral_irq(mc, sbd, 2, cpudev, TIMER_COMPB_IRQ(i));
+-        connect_peripheral_irq(mc, sbd, 3, cpudev, TIMER_COMPC_IRQ(i));
+-        connect_peripheral_irq(mc, sbd, 4, cpudev, TIMER_OVF_IRQ(i));
++        connect_peripheral_irq_ack(mc, sbd, AVR_TIMER_IRQ_CAPT, cpudev,
++                                   TIMER_CAPT_IRQ(i), AVR_TIMER_IRQ_CAPT);
++        connect_peripheral_irq_ack(mc, sbd, AVR_TIMER_IRQ_COMPA, cpudev,
++                                   TIMER_COMPA_IRQ(i), AVR_TIMER_IRQ_COMPA);
++        connect_peripheral_irq_ack(mc, sbd, AVR_TIMER_IRQ_COMPB, cpudev,
++                                   TIMER_COMPB_IRQ(i), AVR_TIMER_IRQ_COMPB);
++        connect_peripheral_irq_ack(mc, sbd, AVR_TIMER_IRQ_COMPC, cpudev,
++                                   TIMER_COMPC_IRQ(i), AVR_TIMER_IRQ_COMPC);
++        connect_peripheral_irq_ack(mc, sbd, AVR_TIMER_IRQ_OVF, cpudev,
++                                   TIMER_OVF_IRQ(i), AVR_TIMER_IRQ_OVF);
+         connect_power_reduction_gpio(s, mc, DEVICE(&s->timer[i]), idx);
+         g_free(devname);
+     }
+ 
++    /* ADC */
++    object_initialize_child(OBJECT(dev), "adc", &s->adc, TYPE_AVR_ADC);
++    object_property_set_uint(OBJECT(&s->adc), "cpu-frequency-hz",
++                             s->xtal_freq_hz, &error_abort);
++    sbd = SYS_BUS_DEVICE(&s->adc);
++    sysbus_realize(sbd, &error_abort);
++    sysbus_mmio_map(sbd, 0, OFFSET_DATA + mc->dev[ADC].addr);
++    connect_peripheral_irq_ack(mc, sbd, 0, cpudev, ADC_IRQ, 0);
++    connect_power_reduction_gpio(s, mc, DEVICE(&s->adc), ADC);
++
++    /* EEPROM */
++    object_initialize_child(OBJECT(dev), "eeprom", &s->eeprom,
++                            TYPE_AVR_EEPROM);
++    qdev_prop_set_uint32(DEVICE(&s->eeprom), "size", mc->eeprom_size);
++    object_property_set_uint(OBJECT(&s->eeprom), "cpu-frequency-hz",
++                             s->xtal_freq_hz, &error_abort);
++    sbd = SYS_BUS_DEVICE(&s->eeprom);
++    if (!sysbus_realize(sbd, errp)) {
++        return;
++    }
++    sysbus_mmio_map(sbd, 0, OFFSET_DATA + mc->dev[EEPROM].addr);
++    connect_peripheral_irq_ack(mc, sbd, 0, cpudev, EE_READY_IRQ, 0);
++
++    /* Watchdog and MCU status register */
++    object_initialize_child(OBJECT(dev), "wdt", &s->wdt, TYPE_AVR_WDT);
++    object_property_set_uint(OBJECT(&s->wdt), "cpu-frequency-hz",
++                             s->xtal_freq_hz, &error_abort);
++    sbd = SYS_BUS_DEVICE(&s->wdt);
++    sysbus_realize(sbd, &error_abort);
++    sysbus_mmio_map(sbd, 0, OFFSET_DATA + mc->dev[WDT].addr);
++    sysbus_mmio_map(sbd, 1, OFFSET_DATA + MCUSR_ADDR);
++    connect_peripheral_irq_ack(mc, sbd, 0, cpudev, WDT_IRQ, 0);
++    qdev_connect_gpio_out_named(cpudev, "wdr", 0,
++                                qdev_get_gpio_in_named(DEVICE(&s->wdt),
++                                                       "wdr", 0));
++
+     create_unimplemented_device("avr-twi",          OFFSET_DATA + 0x0b8, 6);
+-    create_unimplemented_device("avr-adc",          OFFSET_DATA + 0x078, 8);
+     create_unimplemented_device("avr-ext-mem-ctrl", OFFSET_DATA + 0x074, 2);
+-    create_unimplemented_device("avr-watchdog",     OFFSET_DATA + 0x060, 1);
+     create_unimplemented_device("avr-spi",          OFFSET_DATA + 0x04c, 3);
+-    create_unimplemented_device("avr-eeprom",       OFFSET_DATA + 0x03f, 3);
+ }
+ 
+ static const Property atmega_props[] = {
+diff --git a/hw/avr/atmega.h b/hw/avr/atmega.h
+index 9ac4678..2990742 100644
+--- a/hw/avr/atmega.h
++++ b/hw/avr/atmega.h
+@@ -11,9 +11,13 @@
+ #ifndef HW_AVR_ATMEGA_H
+ #define HW_AVR_ATMEGA_H
+ 
++#include "hw/adc/avr_adc.h"
+ #include "hw/char/avr_usart.h"
+-#include "hw/timer/avr_timer16.h"
++#include "hw/gpio/avr_gpio.h"
++#include "hw/nvram/avr_eeprom.h"
++#include "hw/timer/avr_timer.h"
+ #include "hw/misc/avr_power.h"
++#include "hw/watchdog/avr_wdt.h"
+ #include "target/avr/cpu.h"
+ #include "qom/object.h"
+ 
+@@ -39,13 +43,16 @@ struct AtmegaMcuState {
+ 
+     AVRCPU cpu;
+     MemoryRegion flash;
+-    MemoryRegion eeprom;
+     MemoryRegion sram;
+     MemoryRegion sram_io;
+     DeviceState *io;
+     AVRMaskState pwr[POWER_MAX];
++    AVRGpioState gpio[GPIO_MAX];
+     AVRUsartState usart[USART_MAX];
+-    AVRTimer16State timer[TIMER_MAX];
++    AVRTimerState timer[TIMER_MAX];
++    AVRAdcState adc;
++    AVREepromState eeprom;
++    AVRWdtState wdt;
+     uint64_t xtal_freq_hz;
+ };
+ 
+diff --git a/hw/avr/li_charger.c b/hw/avr/li_charger.c
+new file mode 100644
+index 0000000..f9c958b
+--- /dev/null
++++ b/hw/avr/li_charger.c
+@@ -0,0 +1,131 @@
++/*
++ * microfarad-de "li-charger" machine
++ *
++ * Arduino Pro Mini (ATmega328P, 16 MHz) plus the li-charger power stage
++ * and a simulated Lithium-Ion battery, for running the unmodified
++ * li-charger firmware (https://github.com/microfarad-de/li-charger) as a
++ * regression test target.
++ *
++ * Wiring (schematic doc/li-charger-schematic.png):
++ *   D9  / PB1 / OC1A  -> R3 -> Q2 -> Q1 gate (charging MOSFET)
++ *   D13 / PB5         -> R6 -> LED
++ *   A0  / PC0 / ADC0  <- B+ via 180k/10k divider, 100 nF
++ *   A1  / PC1 / ADC1  <- B- (shunt) via 10k, 100 nF
++ *   TXD / RXD         <- USART0 (-serial), CLI at 115200 baud
++ *
++ * The board model is /machine/charger; its QOM properties configure the
++ * supply and battery and inject faults (see li_charger_board.c).  The
++ * EEPROM can be backed by a 1 KiB raw image:
++ *   -drive if=none,id=eeprom,format=raw,file=eeprom.bin
++ *   -global avr-eeprom.drive=eeprom
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "hw/core/boards.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "atmega.h"
++#include "boot.h"
++#include "li_charger_board.h"
++#include "qom/object.h"
++
++#define LI_CHARGER_XTAL_HZ  (16 * 1000 * 1000)
++
++/* Arduino pin mapping */
++#define GATE_PORT   1   /* PORTB */
++#define GATE_PIN    1   /* D9 = PB1 = OC1A */
++#define GATE_TIMER  1
++#define GATE_OC     0   /* channel A */
++#define LED_PORT    1   /* PORTB */
++#define LED_PIN     5   /* D13 = PB5 */
++#define ADC_PORT    2   /* PORTC: A0 = PC0, A1 = PC1 */
++
++struct LiChargerMachineState {
++    /*< private >*/
++    MachineState parent_obj;
++    /*< public >*/
++    AtmegaMcuState mcu;
++    LiChargerBoardState board;
++};
++
++#define TYPE_LI_CHARGER_MACHINE MACHINE_TYPE_NAME("li-charger")
++OBJECT_DECLARE_SIMPLE_TYPE(LiChargerMachineState, LI_CHARGER_MACHINE)
++
++static void li_charger_init(MachineState *machine)
++{
++    LiChargerMachineState *lcm = LI_CHARGER_MACHINE(machine);
++    AtmegaMcuState *mcu = &lcm->mcu;
++    DeviceState *board, *portb, *portc;
++
++    object_initialize_child(OBJECT(machine), "mcu", mcu, TYPE_ATMEGA328_MCU);
++    object_property_set_uint(OBJECT(mcu), "xtal-frequency-hz",
++                             LI_CHARGER_XTAL_HZ, &error_abort);
++    sysbus_realize(SYS_BUS_DEVICE(mcu), &error_fatal);
++
++    portb = DEVICE(&mcu->gpio[GATE_PORT]);
++    portc = DEVICE(&mcu->gpio[ADC_PORT]);
++
++    object_initialize_child(OBJECT(machine), "charger", &lcm->board,
++                            TYPE_LI_CHARGER_BOARD);
++    board = DEVICE(&lcm->board);
++    object_property_set_link(OBJECT(board), "pwm-timer",
++                             OBJECT(&mcu->timer[GATE_TIMER]), &error_abort);
++    qdev_prop_set_uint8(board, "pwm-channel", GATE_OC);
++    qdev_realize(board, NULL, &error_fatal);
++
++    /* Gate drive: D9 level, pull-up and direction; OC1A via the notifier */
++    qdev_connect_gpio_out(portb, GATE_PIN,
++                          qdev_get_gpio_in_named(board, "gate-out", 0));
++    qdev_connect_gpio_out_named(portb, "pullup", GATE_PIN,
++                                qdev_get_gpio_in_named(board,
++                                                       "gate-pullup", 0));
++    qdev_connect_gpio_out_named(portb, "oe", GATE_PIN,
++                                qdev_get_gpio_in_named(board, "gate-oe", 0));
++    /* Status LED */
++    qdev_connect_gpio_out(portb, LED_PIN,
++                          qdev_get_gpio_in_named(board, "led", 0));
++    /* Pull-ups on the analog inputs disturb the measurement */
++    for (int i = 0; i < 2; i++) {
++        qdev_connect_gpio_out_named(portc, "pullup", i,
++                                    qdev_get_gpio_in_named(board,
++                                                           "adc-pullup", i));
++    }
++    avr_adc_set_input_source(&mcu->adc, li_charger_board_adc_input,
++                             &lcm->board);
++
++    if (machine->firmware) {
++        if (!avr_load_firmware(&mcu->cpu, machine, &mcu->flash,
++                               machine->firmware)) {
++            exit(1);
++        }
++    }
++}
++
++static void li_charger_class_init(ObjectClass *oc, const void *data)
++{
++    MachineClass *mc = MACHINE_CLASS(oc);
++
++    mc->desc = "microfarad-de li-charger "
++               "(Arduino Pro Mini ATmega328P, power stage, Li-Ion battery)";
++    mc->init = li_charger_init;
++    mc->default_cpus = 1;
++    mc->min_cpus = mc->default_cpus;
++    mc->max_cpus = mc->default_cpus;
++    mc->no_floppy = 1;
++    mc->no_cdrom = 1;
++    mc->no_parallel = 1;
++}
++
++static const TypeInfo li_charger_machine_types[] = {
++    {
++        .name          = TYPE_LI_CHARGER_MACHINE,
++        .parent        = TYPE_MACHINE,
++        .instance_size = sizeof(LiChargerMachineState),
++        .class_init    = li_charger_class_init,
++    },
++};
++
++DEFINE_TYPES(li_charger_machine_types)
+diff --git a/hw/avr/li_charger_board.c b/hw/avr/li_charger_board.c
+new file mode 100644
+index 0000000..7f8799b
+--- /dev/null
++++ b/hw/avr/li_charger_board.c
+@@ -0,0 +1,851 @@
++/*
++ * microfarad-de "li-charger" board model
++ *
++ * Mock hardware for running the unmodified li-charger firmware
++ * (https://github.com/microfarad-de/li-charger) in QEMU.  The schematic
++ * (doc/li-charger-schematic.png in that repository) is modelled as:
++ *
++ *        +Vs (19.5 V notebook supply, series resistance, current limit)
++ *         |
++ *        Q1 IRF5305 P-MOSFET, gate pulled low by Q2 BC547 when D9 is high
++ *         |
++ *        D2 BY255  (Vf + R)
++ *         |
++ *   B+ ---+--- R4 180k ---+--- R7 10k --- GND        A0 = B+ * 10/190,
++ *   |                     +--- C4 100n -- GND             RC filtered
++ *  wire                   +--- ADC0
++ *   |
++ *  [ N cells: OCV(SoC) + R0 + R1||C1 ]
++ *   |
++ *  wire
++ *   |
++ *   B- ---+--- R5 10k ---+--- ADC1                   A1 = shunt voltage,
++ *         |              +--- C5 100n -- GND              RC filtered
++ *        R8||R9 0.5 ohm shunt
++ *         |
++ *        GND
++ *
++ * There is no inductor: when Q1 conducts, the current is set by the
++ * supply headroom over the battery EMF and the series resistances, and the
++ * PWM duty cycle (31.4 kHz, Timer1 OC1A) chops it.  The RC filters
++ * (tau ~ 1 ms) are much slower than the PWM period (32 us), so the board is
++ * simulated with PWM-averaged quantities: the ADC sees the filtered
++ * averages, the battery integrates the average current.  Ripple is not
++ * modelled; use the ADC "noise-lsb" property to add measurement noise.
++ *
++ * The gate follows the D9 pin: OC1A PWM when Timer1 drives it, otherwise
++ * the port level.  A D9 configured as input with its internal pull-up
++ * enabled sources enough base current through R3 to saturate Q2, which
++ * turns Q1 fully on; "gate-pullup-on" controls this.
++ *
++ * Physics is integrated lazily (1 ms max steps) up to the current virtual
++ * time whenever the ADC samples, the gate changes or a property is
++ * accessed, so the cost is proportional to the firmware's activity.
++ *
++ * Every model parameter is a QOM property ("number" = double, SI units)
++ * that can be set with -global li-charger-board.<name>=<value> or at run
++ * time with qom-set /machine/charger <name> <value>.  Observables
++ * (battery-voltage, battery-current, gate-duty, led-history, ...) are
++ * read-only properties.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include <math.h>
++#include "qapi/error.h"
++#include "qapi/visitor.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "li_charger_board.h"
++
++/* Largest integration step: the RC filters have tau ~ 1 ms */
++#define MAX_STEP_NS     (1 * SCALE_MS)
++
++/*
++ * Open circuit voltage of one NMC cell (LG HE4 like) versus state of
++ * charge.  The table is extended below 0% (deep discharge, for testing the
++ * firmware's undervoltage and safe-charge paths) and above 100%
++ * (overcharge, for testing that the firmware never gets there).
++ */
++static const struct {
++    double soc;
++    double ocv;
++} ocv_table[] = {
++    { -0.020, 2.00 },
++    {  0.000, 2.50 },
++    {  0.005, 2.80 },
++    {  0.020, 3.20 },
++    {  0.050, 3.40 },
++    {  0.100, 3.50 },
++    {  0.200, 3.58 },
++    {  0.300, 3.64 },
++    {  0.400, 3.69 },
++    {  0.500, 3.75 },
++    {  0.600, 3.83 },
++    {  0.700, 3.92 },
++    {  0.800, 4.01 },
++    {  0.900, 4.09 },
++    {  0.950, 4.14 },
++    {  1.000, 4.20 },
++    {  1.050, 4.35 },
++    {  1.100, 4.55 },
++    {  1.200, 5.00 },
++};
++
++#define SOC_MIN (ocv_table[0].soc)
++#define SOC_MAX (ocv_table[ARRAY_SIZE(ocv_table) - 1].soc)
++
++static double cell_ocv(double soc)
++{
++    size_t i;
++
++    if (soc <= SOC_MIN) {
++        return ocv_table[0].ocv;
++    }
++    for (i = 1; i < ARRAY_SIZE(ocv_table); i++) {
++        if (soc <= ocv_table[i].soc) {
++            double f = (soc - ocv_table[i - 1].soc) /
++                       (ocv_table[i].soc - ocv_table[i - 1].soc);
++            return ocv_table[i - 1].ocv +
++                   f * (ocv_table[i].ocv - ocv_table[i - 1].ocv);
++        }
++    }
++    return ocv_table[ARRAY_SIZE(ocv_table) - 1].ocv;
++}
++
++static double cell_soc_for_ocv(double ocv)
++{
++    size_t i;
++
++    if (ocv <= ocv_table[0].ocv) {
++        return SOC_MIN;
++    }
++    for (i = 1; i < ARRAY_SIZE(ocv_table); i++) {
++        if (ocv <= ocv_table[i].ocv) {
++            double f = (ocv - ocv_table[i - 1].ocv) /
++                       (ocv_table[i].ocv - ocv_table[i - 1].ocv);
++            return ocv_table[i - 1].soc +
++                   f * (ocv_table[i].soc - ocv_table[i - 1].soc);
++        }
++    }
++    return SOC_MAX;
++}
++
++static double par(double a, double b)
++{
++    return a * b / (a + b);
++}
++
++static unsigned board_cells(LiChargerBoardState *s)
++{
++    return MAX(1, (unsigned)lround(s->p.battery_cells));
++}
++
++/* PWM-averaged electrical operating point */
++typedef struct {
++    double i_on;        /* charger current while Q1 conducts */
++    double i_avg;       /* average charger current (through the shunt) */
++    double i_cell;      /* average current into the cells (charger - load) */
++    double v_bp_avg;    /* average B+ potential */
++    double v_bm_avg;    /* average B- potential (shunt voltage) */
++    double v_bat_avg;   /* average battery terminal voltage */
++    double emf;         /* OCV + polarization of the whole pack */
++    double supply_i;    /* average current drawn from the supply */
++} OperatingPoint;
++
++/*
++ * Average of a node that is charged to 1 (instantly) while the gate is on
++ * and decays with @tau while it is off, over one PWM period.
++ */
++static double pwm_hold_fraction(double d, double period, double tau)
++{
++    if (d <= 0 || d >= 1 || tau <= 0 || period <= 0) {
++        return MIN(MAX(d, 0.0), 1.0);
++    }
++    return d + tau / period * (1 - exp(-(1 - d) * period / tau));
++}
++
++static void board_solve(LiChargerBoardState *s, OperatingPoint *op)
++{
++    const LiChargerParams *p = &s->p;
++    unsigned n = board_cells(s);
++    double d = s->duty;
++    double r_front = p->supply_resistance + p->fet_rds_on +
++                     p->diode_resistance;
++
++    memset(op, 0, sizeof(*op));
++    op->emf = n * (cell_ocv(s->soc) + p->battery_ocv_offset + s->vpol);
++    /* With the charger disconnected only the load acts on the cells */
++    op->i_cell = -p->battery_load_current;
++
++    if (p->output_short) {
++        /*
++         * B+ shorted to B- at the output terminals; the battery is assumed
++         * to be isolated by its BMS.
++         */
++        double i_on = MAX(0.0, (p->supply_voltage - p->diode_vf) /
++                               (r_front + p->shunt_resistance));
++
++        op->i_on = MIN(i_on, p->supply_current_limit);
++        op->i_avg = d * op->i_on;
++        op->v_bm_avg = op->i_avg * p->shunt_resistance;
++        op->v_bp_avg = op->v_bm_avg;
++    } else if (!p->battery_connected) {
++        /*
++         * Only the 190k sense divider loads the output.  B+ is charged
++         * through Q1 and D2 while Q1 conducts; D2 then blocks and the
++         * output capacitance holds B+ up, discharged by the divider only.
++         */
++        double r_div = p->divider_top + p->divider_bottom;
++        double v_on = MAX(0.0, (p->supply_voltage - p->diode_vf) *
++                               r_div / (r_div + r_front));
++
++        op->v_bp_avg = v_on * pwm_hold_fraction(d, s->pwm_period,
++                                                r_div * p->output_capacitance);
++    } else {
++        double r_pack = n * p->battery_r0;
++        double r_loop = r_front + p->wire_resistance + p->shunt_resistance +
++                        r_pack;
++        double i_on = (p->supply_voltage - p->diode_vf - op->emf +
++                       r_pack * p->battery_load_current) / r_loop;
++        double v_bp_on, v_bp_off;
++
++        /* D2 blocks reverse current; the adapter limits its output */
++        op->i_on = MIN(MAX(0.0, i_on), p->supply_current_limit);
++        op->i_avg = d * op->i_on;
++        op->i_cell = op->i_avg - p->battery_load_current;
++
++        v_bp_on = op->i_on * (p->shunt_resistance + p->wire_resistance) +
++                  op->emf + r_pack * (op->i_on - p->battery_load_current);
++        v_bp_off = op->emf - r_pack * p->battery_load_current;
++        op->v_bp_avg = d * v_bp_on + (1 - d) * v_bp_off;
++        op->v_bm_avg = op->i_avg * p->shunt_resistance;
++        op->v_bat_avg = op->emf + r_pack * op->i_cell;
++    }
++    op->supply_i = op->i_avg;
++}
++
++/* Thevenin source seen by an ADC pin, including the MCU pull-up */
++static void board_adc_source(LiChargerBoardState *s, const OperatingPoint *op,
++                             unsigned ch, double *v, double *tau)
++{
++    const LiChargerParams *p = &s->p;
++    double vth, rth, c;
++
++    if (ch == 0) {
++        vth = op->v_bp_avg * p->divider_bottom /
++              (p->divider_top + p->divider_bottom);
++        rth = par(p->divider_top, p->divider_bottom);
++        c = p->a0_capacitance;
++    } else {
++        vth = op->v_bm_avg;
++        rth = p->a1_resistance;
++        c = p->a1_capacitance;
++    }
++    if (s->a_pullup[ch]) {
++        vth = (vth * p->mcu_pullup + p->vcc * rth) / (rth + p->mcu_pullup);
++        rth = par(rth, p->mcu_pullup);
++    }
++    *v = vth;
++    *tau = rth * c;
++}
++
++static double relax(double x, double target, double dt, double tau)
++{
++    if (tau <= 0) {
++        return target;
++    }
++    return target + (x - target) * exp(-dt / tau);
++}
++
++static void board_step(LiChargerBoardState *s, double dt)
++{
++    const LiChargerParams *p = &s->p;
++    unsigned n = board_cells(s);
++    double tau1 = p->battery_r1 * p->battery_c1;
++    OperatingPoint op;
++
++    board_solve(s, &op);
++
++    /* ADC pin filters */
++    for (unsigned ch = 0; ch < 2; ch++) {
++        double v, tau;
++
++        board_adc_source(s, &op, ch, &v, &tau);
++        s->va[ch] = relax(s->va[ch], v, dt, tau);
++    }
++
++    /* Cells: charge balance and RC polarization */
++    s->soc += op.i_cell * dt / (3600.0 * p->battery_capacity);
++    s->soc = MIN(MAX(s->soc, SOC_MIN), SOC_MAX);
++    s->vpol = relax(s->vpol, op.i_cell * p->battery_r1, dt, tau1);
++
++    /* Statistics */
++    s->charge_ah += op.i_avg * dt / 3600.0;
++    s->gate_on_s += s->duty * dt;
++    if (p->battery_connected && !p->output_short) {
++        s->max_cell_voltage = MAX(s->max_cell_voltage, op.v_bat_avg / n);
++    }
++    s->max_current = MAX(s->max_current, op.i_avg);
++}
++
++/* Integrate the model up to the current virtual time */
++static void board_sync(LiChargerBoardState *s)
++{
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    int64_t dt = now - s->last_ns;
++
++    while (dt > 0) {
++        int64_t step = MIN(dt, MAX_STEP_NS);
++
++        board_step(s, step * 1e-9);
++        dt -= step;
++    }
++    s->last_ns = now;
++}
++
++static void history_add(LiChargerHistory *h, double value)
++{
++    h->ev[h->head].t_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    h->ev[h->head].value = value;
++    h->head = (h->head + 1) % LI_CHARGER_HIST;
++    h->count = MIN(h->count + 1, LI_CHARGER_HIST);
++}
++
++static char *history_format(const LiChargerHistory *h)
++{
++    GString *str = g_string_new("");
++    unsigned start = (h->head + LI_CHARGER_HIST - h->count) % LI_CHARGER_HIST;
++
++    for (unsigned i = 0; i < h->count; i++) {
++        const LiChargerEvent *e = &h->ev[(start + i) % LI_CHARGER_HIST];
++
++        g_string_append_printf(str, "%s%" PRId64 ":%.6g", i ? " " : "",
++                               e->t_ns, e->value);
++    }
++    return g_string_free(str, false);
++}
++
++static double board_gate_duty(LiChargerBoardState *s)
++{
++    if (s->gate_oe) {
++        if (s->pwm_timer) {
++            AVRTimerOC oc;
++
++            avr_timer_get_oc(s->pwm_timer, s->pwm_channel, &oc);
++            if (oc.connected) {
++                s->pwm_period = oc.period_ns * 1e-9;
++                return (double)oc.duty / AVR_TIMER_DUTY_ONE;
++            }
++        }
++        return s->gate_out ? 1.0 : 0.0;
++    }
++    return (s->gate_pullup && s->p.gate_pullup_on) ? 1.0 : 0.0;
++}
++
++/* Something that may change the gate drive happened */
++static void board_gate_update(LiChargerBoardState *s)
++{
++    double duty = board_gate_duty(s);
++
++    if (duty != s->duty) {
++        board_sync(s);      /* integrate with the old duty first */
++        s->duty = duty;
++        history_add(&s->gate_hist, duty);
++    }
++}
++
++static void board_pwm_notify(Notifier *n, void *data)
++{
++    LiChargerBoardState *s = container_of(n, LiChargerBoardState,
++                                          pwm_notifier);
++
++    board_gate_update(s);
++}
++
++static void board_set_gate_out(void *opaque, int irq, int level)
++{
++    LiChargerBoardState *s = opaque;
++
++    s->gate_out = level;
++    board_gate_update(s);
++}
++
++static void board_set_gate_pullup(void *opaque, int irq, int level)
++{
++    LiChargerBoardState *s = opaque;
++
++    s->gate_pullup = level;
++    board_gate_update(s);
++}
++
++static void board_set_gate_oe(void *opaque, int irq, int level)
++{
++    LiChargerBoardState *s = opaque;
++
++    s->gate_oe = level;
++    board_gate_update(s);
++}
++
++static void board_set_led(void *opaque, int irq, int level)
++{
++    LiChargerBoardState *s = opaque;
++
++    if (s->led != !!level) {
++        s->led = level;
++        s->led_toggles++;
++        history_add(&s->led_hist, level);
++    }
++}
++
++static void board_set_a_pullup(void *opaque, int irq, int level)
++{
++    LiChargerBoardState *s = opaque;
++
++    board_sync(s);
++    s->a_pullup[irq] = level;
++}
++
++uint32_t li_charger_board_adc_input(void *opaque, unsigned channel)
++{
++    LiChargerBoardState *s = opaque;
++    double v;
++
++    if (channel >= 2) {
++        return 0;   /* A2..A7 and the temperature sensor are not wired */
++    }
++    board_sync(s);
++    v = MIN(MAX(s->va[channel], 0.0), s->p.vcc);
++    return lround(v * 1e6);
++}
++
++/*
++ * Parameters ("number" properties, SI units)
++ */
++typedef struct {
++    const char *name;
++    size_t offset;
++    double def;
++    double min;
++    double max;
++    const char *desc;
++} BoardParam;
++
++#define PARAM(_name, _field, _def, _min, _max, _desc) \
++    { _name, offsetof(LiChargerBoardState, p._field), _def, _min, _max, _desc }
++
++static const BoardParam board_params[] = {
++    PARAM("supply-voltage", supply_voltage, 19.5, 0, 40,
++          "Supply (power jack) open circuit voltage, V"),
++    PARAM("supply-resistance", supply_resistance, 0.1, 0, 100,
++          "Supply output resistance incl. cable, ohm"),
++    PARAM("supply-current-limit", supply_current_limit, 3.33, 0.001, 100,
++          "Supply current limit, A"),
++    PARAM("fet-rds-on", fet_rds_on, 0.06, 0, 100,
++          "Q1 on resistance, ohm"),
++    PARAM("diode-vf", diode_vf, 0.65, 0, 5,
++          "D2 forward voltage at zero current, V"),
++    PARAM("diode-resistance", diode_resistance, 0.08, 0, 100,
++          "D2 forward resistance, ohm"),
++    PARAM("shunt-resistance", shunt_resistance, 0.5, 0.001, 100,
++          "Current shunt (R8 || R9), ohm"),
++    PARAM("wire-resistance", wire_resistance, 0.05, 0, 100,
++          "Battery leads and contacts, ohm"),
++    PARAM("output-capacitance", output_capacitance, 100e-12, 0, 1,
++          "B+ to GND (D2 junction, wiring), holds B+ up between PWM "
++          "pulses without a battery, F"),
++    PARAM("divider-top", divider_top, 180e3, 1, 1e9,
++          "R4, ohm"),
++    PARAM("divider-bottom", divider_bottom, 10e3, 1, 1e9,
++          "R7, ohm"),
++    PARAM("a0-capacitance", a0_capacitance, 100e-9, 0, 1,
++          "C4, F"),
++    PARAM("a1-resistance", a1_resistance, 10e3, 1, 1e9,
++          "R5, ohm"),
++    PARAM("a1-capacitance", a1_capacitance, 100e-9, 0, 1,
++          "C5, F"),
++    PARAM("mcu-pullup", mcu_pullup, 35e3, 1e3, 1e9,
++          "ATmega328P I/O pull-up resistance, ohm"),
++    PARAM("vcc", vcc, 5.0, 1.8, 5.5,
++          "MCU supply voltage, V"),
++    PARAM("battery-cells", battery_cells, 1, 1, 8,
++          "Number of cells in series"),
++    PARAM("battery-capacity", battery_capacity, 2.5, 1e-6, 1000,
++          "Cell capacity, Ah"),
++    PARAM("battery-r0", battery_r0, 0.025, 0, 100,
++          "Cell series resistance, ohm"),
++    PARAM("battery-r1", battery_r1, 0.015, 0, 100,
++          "Cell polarization resistance, ohm"),
++    PARAM("battery-c1", battery_c1, 2000, 1e-6, 1e9,
++          "Cell polarization capacitance, F"),
++    PARAM("battery-load-current", battery_load_current, 0, -100, 100,
++          "Load on the battery pack, A (positive discharges)"),
++    PARAM("battery-ocv-offset", battery_ocv_offset, 0, -5, 5,
++          "Shift of the cell OCV curve, V"),
++};
++
++static void board_get_param(Object *obj, Visitor *v, const char *name,
++                            void *opaque, Error **errp)
++{
++    const BoardParam *bp = opaque;
++    double val = *(double *)((uint8_t *)obj + bp->offset);
++
++    visit_type_number(v, name, &val, errp);
++}
++
++static void board_set_param(Object *obj, Visitor *v, const char *name,
++                            void *opaque, Error **errp)
++{
++    LiChargerBoardState *s = LI_CHARGER_BOARD(obj);
++    const BoardParam *bp = opaque;
++    double val;
++
++    if (!visit_type_number(v, name, &val, errp)) {
++        return;
++    }
++    if (!(val >= bp->min && val <= bp->max)) {
++        error_setg(errp, "%s must be within [%g, %g]", name, bp->min,
++                   bp->max);
++        return;
++    }
++    /* The old value was in effect until now */
++    board_sync(s);
++    *(double *)((uint8_t *)obj + bp->offset) = val;
++}
++
++typedef struct {
++    const char *name;
++    size_t offset;
++    bool def;
++    const char *desc;
++} BoardSwitch;
++
++#define SWITCH(_name, _field, _def, _desc) \
++    { _name, offsetof(LiChargerBoardState, p._field), _def, _desc }
++
++static const BoardSwitch board_switches[] = {
++    SWITCH("battery-connected", battery_connected, true,
++           "Battery connected to the output (false: removed, or BMS open)"),
++    SWITCH("output-short", output_short, false,
++           "Output terminals shorted (battery isolated)"),
++    SWITCH("gate-pullup-on", gate_pullup_on, true,
++           "A pulled-up D9 input turns the MOSFET on via Q2"),
++};
++
++static void board_get_switch(Object *obj, Visitor *v, const char *name,
++                             void *opaque, Error **errp)
++{
++    const BoardSwitch *bs = opaque;
++    bool val = *(bool *)((uint8_t *)obj + bs->offset);
++
++    visit_type_bool(v, name, &val, errp);
++}
++
++static void board_set_switch(Object *obj, Visitor *v, const char *name,
++                             void *opaque, Error **errp)
++{
++    LiChargerBoardState *s = LI_CHARGER_BOARD(obj);
++    const BoardSwitch *bs = opaque;
++    bool val;
++
++    if (!visit_type_bool(v, name, &val, errp)) {
++        return;
++    }
++    board_sync(s);
++    *(bool *)((uint8_t *)obj + bs->offset) = val;
++    board_gate_update(s);
++}
++
++/*
++ * State and observables
++ */
++typedef enum {
++    OBS_TIME,
++    OBS_GATE_DUTY,
++    OBS_GATE_ON_TIME,
++    OBS_SOC,
++    OBS_OCV,
++    OBS_POLARIZATION,
++    OBS_BAT_VOLTAGE,
++    OBS_BAT_CURRENT,
++    OBS_ON_CURRENT,
++    OBS_SUPPLY_CURRENT,
++    OBS_CHARGE,
++    OBS_V1,
++    OBS_V2,
++    OBS_ADC0,
++    OBS_ADC1,
++    OBS_MAX_CELL_VOLTAGE,
++    OBS_MAX_CURRENT,
++} BoardObservable;
++
++typedef struct {
++    const char *name;
++    BoardObservable id;
++    bool writable;
++    const char *desc;
++} BoardObs;
++
++static const BoardObs board_obs[] = {
++    { "time", OBS_TIME, false, "Virtual time, s" },
++    { "gate-duty", OBS_GATE_DUTY, false, "MOSFET duty cycle, 0..1" },
++    { "gate-on-time", OBS_GATE_ON_TIME, true,
++      "Integral of the gate duty cycle, s (writable, to reset)" },
++    { "battery-soc", OBS_SOC, true, "Cell state of charge, 0..1" },
++    { "battery-ocv", OBS_OCV, true,
++      "Cell open circuit voltage, V (writing sets the state of charge)" },
++    { "battery-polarization", OBS_POLARIZATION, true,
++      "Cell polarization voltage, V" },
++    { "battery-voltage", OBS_BAT_VOLTAGE, false,
++      "Pack terminal voltage, PWM averaged, V" },
++    { "battery-current", OBS_BAT_CURRENT, false,
++      "Charging current, PWM averaged, A" },
++    { "on-current", OBS_ON_CURRENT, false,
++      "Charging current while the MOSFET conducts, A" },
++    { "supply-current", OBS_SUPPLY_CURRENT, false,
++      "Average current drawn by the power stage, A" },
++    { "charge", OBS_CHARGE, true,
++      "Charge delivered by the charger, Ah (writable, to reset)" },
++    { "v1", OBS_V1, false, "B+ potential, PWM averaged, V" },
++    { "v2", OBS_V2, false, "B- potential (shunt voltage), PWM averaged, V" },
++    { "adc0-voltage", OBS_ADC0, false, "Voltage on the ADC0 pin, V" },
++    { "adc1-voltage", OBS_ADC1, false, "Voltage on the ADC1 pin, V" },
++    { "max-cell-voltage", OBS_MAX_CELL_VOLTAGE, true,
++      "Highest cell terminal voltage seen, V (writable, to reset)" },
++    { "max-current", OBS_MAX_CURRENT, true,
++      "Highest average charging current seen, A (writable, to reset)" },
++};
++
++static void board_get_obs(Object *obj, Visitor *v, const char *name,
++                          void *opaque, Error **errp)
++{
++    LiChargerBoardState *s = LI_CHARGER_BOARD(obj);
++    const BoardObs *bo = opaque;
++    OperatingPoint op;
++    double val = 0;
++
++    board_sync(s);
++    board_solve(s, &op);
++
++    switch (bo->id) {
++    case OBS_TIME:
++        val = s->last_ns * 1e-9;
++        break;
++    case OBS_GATE_DUTY:
++        val = s->duty;
++        break;
++    case OBS_GATE_ON_TIME:
++        val = s->gate_on_s;
++        break;
++    case OBS_SOC:
++        val = s->soc;
++        break;
++    case OBS_OCV:
++        val = cell_ocv(s->soc) + s->p.battery_ocv_offset;
++        break;
++    case OBS_POLARIZATION:
++        val = s->vpol;
++        break;
++    case OBS_BAT_VOLTAGE:
++        val = s->p.battery_connected && !s->p.output_short ?
++              op.v_bat_avg : 0;
++        break;
++    case OBS_BAT_CURRENT:
++        val = s->p.battery_connected && !s->p.output_short ? op.i_avg : 0;
++        break;
++    case OBS_ON_CURRENT:
++        val = op.i_on;
++        break;
++    case OBS_SUPPLY_CURRENT:
++        val = op.supply_i;
++        break;
++    case OBS_CHARGE:
++        val = s->charge_ah;
++        break;
++    case OBS_V1:
++        val = op.v_bp_avg;
++        break;
++    case OBS_V2:
++        val = op.v_bm_avg;
++        break;
++    case OBS_ADC0:
++        val = s->va[0];
++        break;
++    case OBS_ADC1:
++        val = s->va[1];
++        break;
++    case OBS_MAX_CELL_VOLTAGE:
++        val = s->max_cell_voltage;
++        break;
++    case OBS_MAX_CURRENT:
++        val = s->max_current;
++        break;
++    }
++    visit_type_number(v, name, &val, errp);
++}
++
++static void board_set_obs(Object *obj, Visitor *v, const char *name,
++                          void *opaque, Error **errp)
++{
++    LiChargerBoardState *s = LI_CHARGER_BOARD(obj);
++    const BoardObs *bo = opaque;
++    double val;
++
++    if (!visit_type_number(v, name, &val, errp)) {
++        return;
++    }
++    board_sync(s);
++    switch (bo->id) {
++    case OBS_GATE_ON_TIME:
++        s->gate_on_s = val;
++        break;
++    case OBS_SOC:
++        if (!(val >= SOC_MIN && val <= SOC_MAX)) {
++            error_setg(errp, "%s must be within [%g, %g]", name, SOC_MIN,
++                       SOC_MAX);
++            return;
++        }
++        s->soc = val;
++        break;
++    case OBS_OCV:
++        s->soc = cell_soc_for_ocv(val - s->p.battery_ocv_offset);
++        break;
++    case OBS_POLARIZATION:
++        s->vpol = val;
++        break;
++    case OBS_CHARGE:
++        s->charge_ah = val;
++        break;
++    case OBS_MAX_CELL_VOLTAGE:
++        s->max_cell_voltage = val;
++        break;
++    case OBS_MAX_CURRENT:
++        s->max_current = val;
++        break;
++    default:
++        error_setg(errp, "%s is read-only", name);
++        break;
++    }
++}
++
++static char *board_get_led_history(Object *obj, Error **errp)
++{
++    return history_format(&LI_CHARGER_BOARD(obj)->led_hist);
++}
++
++static char *board_get_gate_history(Object *obj, Error **errp)
++{
++    return history_format(&LI_CHARGER_BOARD(obj)->gate_hist);
++}
++
++static bool board_get_led(Object *obj, Error **errp)
++{
++    return LI_CHARGER_BOARD(obj)->led;
++}
++
++static void board_init(Object *obj)
++{
++    LiChargerBoardState *s = LI_CHARGER_BOARD(obj);
++    DeviceState *dev = DEVICE(obj);
++
++    for (size_t i = 0; i < ARRAY_SIZE(board_params); i++) {
++        *(double *)((uint8_t *)obj + board_params[i].offset) =
++            board_params[i].def;
++    }
++    for (size_t i = 0; i < ARRAY_SIZE(board_switches); i++) {
++        *(bool *)((uint8_t *)obj + board_switches[i].offset) =
++            board_switches[i].def;
++    }
++    s->soc = 0.5;
++
++    object_property_add_link(obj, "pwm-timer", TYPE_AVR_TIMER,
++                             (Object **)&s->pwm_timer,
++                             object_property_allow_set_link,
++                             OBJ_PROP_LINK_STRONG);
++
++    qdev_init_gpio_in_named(dev, board_set_gate_out, "gate-out", 1);
++    qdev_init_gpio_in_named(dev, board_set_gate_pullup, "gate-pullup", 1);
++    qdev_init_gpio_in_named(dev, board_set_gate_oe, "gate-oe", 1);
++    qdev_init_gpio_in_named(dev, board_set_led, "led", 1);
++    qdev_init_gpio_in_named(dev, board_set_a_pullup, "adc-pullup", 2);
++
++    object_property_add_uint32_ptr(obj, "led-toggles", &s->led_toggles,
++                                   OBJ_PROP_FLAG_READ);
++}
++
++static void board_realize(DeviceState *dev, Error **errp)
++{
++    LiChargerBoardState *s = LI_CHARGER_BOARD(dev);
++
++    if (s->pwm_timer) {
++        s->pwm_notifier.notify = board_pwm_notify;
++        avr_timer_add_oc_notifier(s->pwm_timer, &s->pwm_notifier);
++    }
++    s->last_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    s->duty = board_gate_duty(s);
++}
++
++static const Property board_properties[] = {
++    DEFINE_PROP_UINT8("pwm-channel", LiChargerBoardState, pwm_channel, 0),
++};
++
++static void board_class_init(ObjectClass *oc, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(oc);
++
++    dc->realize = board_realize;
++    dc->desc = "li-charger power stage, sense network and battery";
++    device_class_set_props(dc, board_properties);
++    /* Reason: needs wiring to the MCU, done by the li-charger machine */
++    dc->user_creatable = false;
++
++    for (size_t i = 0; i < ARRAY_SIZE(board_params); i++) {
++        const BoardParam *bp = &board_params[i];
++        g_autofree char *desc = g_strdup_printf("%s (default %g)", bp->desc,
++                                                bp->def);
++
++        object_class_property_add(oc, bp->name, "number", board_get_param,
++                                  board_set_param, NULL, (void *)bp);
++        object_class_property_set_description(oc, bp->name, desc);
++    }
++    for (size_t i = 0; i < ARRAY_SIZE(board_switches); i++) {
++        const BoardSwitch *bs = &board_switches[i];
++
++        object_class_property_add(oc, bs->name, "bool", board_get_switch,
++                                  board_set_switch, NULL, (void *)bs);
++        object_class_property_set_description(oc, bs->name, bs->desc);
++    }
++    for (size_t i = 0; i < ARRAY_SIZE(board_obs); i++) {
++        const BoardObs *bo = &board_obs[i];
++
++        object_class_property_add(oc, bo->name, "number", board_get_obs,
++                                  bo->writable ? board_set_obs : NULL,
++                                  NULL, (void *)bo);
++        object_class_property_set_description(oc, bo->name, bo->desc);
++    }
++    object_class_property_add_bool(oc, "led", board_get_led, NULL);
++    object_class_property_set_description(oc, "led", "LED (D13) state");
++    object_class_property_add_str(oc, "led-history", board_get_led_history,
++                                  NULL);
++    object_class_property_set_description(oc, "led-history",
++        "Last LED transitions as 't_ns:state' pairs");
++    object_class_property_add_str(oc, "gate-history", board_get_gate_history,
++                                  NULL);
++    object_class_property_set_description(oc, "gate-history",
++        "Last gate duty cycle changes as 't_ns:duty' pairs");
++}
++
++static const TypeInfo board_types[] = {
++    {
++        .name          = TYPE_LI_CHARGER_BOARD,
++        .parent        = TYPE_DEVICE,
++        .instance_size = sizeof(LiChargerBoardState),
++        .instance_init = board_init,
++        .class_init    = board_class_init,
++    },
++};
++
++DEFINE_TYPES(board_types)
+diff --git a/hw/avr/li_charger_board.h b/hw/avr/li_charger_board.h
+new file mode 100644
+index 0000000..045c01e
+--- /dev/null
++++ b/hw/avr/li_charger_board.h
+@@ -0,0 +1,104 @@
++/*
++ * microfarad-de "li-charger" board model: power stage, sense network and
++ * Lithium-Ion battery attached to an ATmega328P (Arduino Pro Mini)
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_AVR_LI_CHARGER_BOARD_H
++#define HW_AVR_LI_CHARGER_BOARD_H
++
++#include "hw/core/qdev.h"
++#include "hw/timer/avr_timer.h"
++#include "qemu/notify.h"
++#include "qom/object.h"
++
++#define TYPE_LI_CHARGER_BOARD "li-charger-board"
++OBJECT_DECLARE_SIMPLE_TYPE(LiChargerBoardState, LI_CHARGER_BOARD)
++
++#define LI_CHARGER_HIST 128
++
++typedef struct LiChargerEvent {
++    int64_t t_ns;
++    double value;
++} LiChargerEvent;
++
++typedef struct LiChargerHistory {
++    LiChargerEvent ev[LI_CHARGER_HIST];
++    unsigned head;      /* next slot to write */
++    unsigned count;
++} LiChargerHistory;
++
++/* Model parameters; see li_charger_board.c for units and defaults */
++typedef struct LiChargerParams {
++    /* supply and power stage */
++    double supply_voltage;
++    double supply_resistance;
++    double supply_current_limit;
++    double fet_rds_on;
++    double diode_vf;
++    double diode_resistance;
++    double shunt_resistance;
++    double wire_resistance;
++    double output_capacitance;      /* B+ node to GND */
++    /* sense network */
++    double divider_top;
++    double divider_bottom;
++    double a0_capacitance;
++    double a1_resistance;
++    double a1_capacitance;
++    double mcu_pullup;
++    double vcc;
++    /* battery, per cell unless noted */
++    double battery_cells;
++    double battery_capacity;
++    double battery_r0;
++    double battery_r1;
++    double battery_c1;
++    double battery_load_current;    /* whole pack, A, + discharges */
++    double battery_ocv_offset;
++    /* switches */
++    bool battery_connected;
++    bool output_short;
++    bool gate_pullup_on;
++} LiChargerParams;
++
++struct LiChargerBoardState {
++    /*< private >*/
++    DeviceState parent_obj;
++
++    /*< public >*/
++    AVRTimerState *pwm_timer;   /* timer driving the MOSFET gate pin */
++    uint8_t pwm_channel;        /* output compare channel (0 = OCnA) */
++    Notifier pwm_notifier;
++
++    LiChargerParams p;
++
++    /* digital inputs from the MCU */
++    bool gate_out;              /* gate pin driven high */
++    bool gate_pullup;           /* gate pin weakly pulled up */
++    bool gate_oe;               /* gate pin is an output */
++    bool led;
++    bool a_pullup[2];           /* pull-ups on the ADC0/ADC1 pins */
++
++    /* simulation state */
++    int64_t last_ns;
++    double duty;                /* effective MOSFET duty cycle */
++    double pwm_period;          /* gate PWM period, s (0: static) */
++    double soc;                 /* state of charge, per cell, 0..1 */
++    double vpol;                /* polarization voltage, per cell */
++    double va[2];               /* filtered ADC0 / ADC1 pin voltages */
++
++    /* statistics */
++    double charge_ah;           /* charge delivered by the charger */
++    double gate_on_s;           /* integral of the duty cycle */
++    double max_cell_voltage;
++    double max_current;
++    LiChargerHistory led_hist;
++    LiChargerHistory gate_hist;
++    uint32_t led_toggles;
++};
++
++uint32_t li_charger_board_adc_input(void *opaque, unsigned channel);
++
++#endif /* HW_AVR_LI_CHARGER_BOARD_H */
+diff --git a/hw/avr/meson.build b/hw/avr/meson.build
+index 46d53fb..8d23563 100644
+--- a/hw/avr/meson.build
++++ b/hw/avr/meson.build
+@@ -2,5 +2,6 @@ avr_ss = ss.source_set()
+ avr_ss.add(files('boot.c'))
+ avr_ss.add(when: 'CONFIG_AVR_ATMEGA_MCU', if_true: files('atmega.c'))
+ avr_ss.add(when: 'CONFIG_ARDUINO', if_true: files('arduino.c'))
++avr_ss.add(when: 'CONFIG_LI_CHARGER', if_true: files('li_charger.c', 'li_charger_board.c'))
+ 
+ hw_arch += {'avr': avr_ss}
+diff --git a/hw/char/avr_usart.c b/hw/char/avr_usart.c
+index 30e135a..c0c0053 100644
+--- a/hw/char/avr_usart.c
++++ b/hw/char/avr_usart.c
+@@ -25,12 +25,86 @@
+ #include "hw/core/irq.h"
+ #include "hw/core/qdev-properties.h"
+ #include "hw/core/qdev-properties-system.h"
++#include "qemu/host-utils.h"
++
++/* Duration of one frame in ns, or 0 if frame timing is not modelled */
++static int64_t avr_usart_frame_ns(AVRUsartState *usart)
++{
++    uint32_t ubrr = ((usart->brrh << 8) | usart->brrl) + 1;
++    uint32_t divisor = (usart->csra & USART_CSRA_U2X) ? 8 : 16;
++    unsigned data_bits = ctpop8(usart->char_mask);
++    unsigned bits = 1 + data_bits +
++                    ((usart->csrc & USART_CSRC_PM1) ? 1 : 0) +
++                    ((usart->csrc & USART_CSRC_USBS) ? 2 : 1);
++
++    if (!usart->cpu_freq_hz) {
++        return 0;
++    }
++    /* baud = f / (divisor * (UBRR + 1)) */
++    return muldiv64(bits * (uint64_t)divisor * ubrr, NANOSECONDS_PER_SECOND,
++                    usart->cpu_freq_hz);
++}
++
++static void avr_usart_update_dre_irq(AVRUsartState *usart)
++{
++    qemu_set_irq(usart->dre_irq, (usart->csrb & USART_CSRB_DREIE) &&
++                                 (usart->csra & USART_CSRA_DRE));
++}
++
++static void avr_usart_tx_complete(AVRUsartState *usart)
++{
++    usart->csra |= USART_CSRA_TXC;
++    if (usart->csrb & USART_CSRB_TXCIE) {
++        qemu_set_irq(usart->txc_irq, 1);
++        /* The flag is cleared when the interrupt is executed */
++        usart->csra &= 0xff ^ USART_CSRA_TXC;
++    }
++}
++
++/* Move a character into the transmit shift register */
++static void avr_usart_tx_shift(AVRUsartState *usart, uint8_t data)
++{
++    int64_t frame_ns = avr_usart_frame_ns(usart);
++
++    qemu_chr_fe_write_all(&usart->chr, &data, 1);
++    if (!frame_ns) {
++        avr_usart_tx_complete(usart);
++        return;
++    }
++    usart->tx_shifting = true;
++    timer_mod(usart->tx_timer,
++              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + frame_ns);
++}
++
++static void avr_usart_tx_timer_cb(void *opaque)
++{
++    AVRUsartState *usart = opaque;
++
++    usart->tx_shifting = false;
++    if (usart->tx_buf_full) {
++        usart->tx_buf_full = false;
++        usart->csra |= USART_CSRA_DRE;
++        avr_usart_tx_shift(usart, usart->tx_buf);
++        avr_usart_update_dre_irq(usart);
++    } else {
++        avr_usart_tx_complete(usart);
++    }
++}
++
++static void avr_usart_rx_timer_cb(void *opaque)
++{
++    AVRUsartState *usart = opaque;
++
++    usart->rx_busy = false;
++    qemu_chr_fe_accept_input(&usart->chr);
++}
+ 
+ static int avr_usart_can_receive(void *opaque)
+ {
+     AVRUsartState *usart = opaque;
+ 
+-    if (usart->data_valid || !(usart->csrb & USART_CSRB_RXEN)) {
++    if (usart->data_valid || usart->rx_busy ||
++        !(usart->csrb & USART_CSRB_RXEN)) {
+         return 0;
+     }
+     return 1;
+@@ -39,6 +113,8 @@ static int avr_usart_can_receive(void *opaque)
+ static void avr_usart_receive(void *opaque, const uint8_t *buffer, int size)
+ {
+     AVRUsartState *usart = opaque;
++    int64_t frame_ns = avr_usart_frame_ns(usart);
++
+     assert(size == 1);
+     assert(!usart->data_valid);
+     usart->data = buffer[0];
+@@ -47,6 +123,12 @@ static void avr_usart_receive(void *opaque, const uint8_t *buffer, int size)
+     if (usart->csrb & USART_CSRB_RXCIE) {
+         qemu_set_irq(usart->rxc_irq, 1);
+     }
++    if (frame_ns) {
++        /* The next character cannot arrive before this frame time */
++        usart->rx_busy = true;
++        timer_mod(usart->rx_timer,
++                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + frame_ns);
++    }
+ }
+ 
+ static void update_char_mask(AVRUsartState *usart)
+@@ -99,6 +181,13 @@ static void avr_usart_reset(DeviceState *dev)
+     usart->csrc = 0b00000110;
+     usart->brrl = 0;
+     usart->brrh = 0;
++    usart->tx_shifting = false;
++    usart->tx_buf_full = false;
++    usart->rx_busy = false;
++    if (usart->tx_timer) {
++        timer_del(usart->tx_timer);
++        timer_del(usart->rx_timer);
++    }
+     update_char_mask(usart);
+     qemu_set_irq(usart->rxc_irq, 0);
+     qemu_set_irq(usart->txc_irq, 0);
+@@ -170,17 +259,21 @@ static void avr_usart_write(void *opaque, hwaddr addr, uint64_t value,
+             /* Transmitter disabled, ignore. */
+             return;
+         }
+-        usart->csra |= USART_CSRA_TXC;
+-        usart->csra |= USART_CSRA_DRE;
+-        if (usart->csrb & USART_CSRB_TXCIE) {
+-            qemu_set_irq(usart->txc_irq, 1);
+-            usart->csra &= 0xff ^ USART_CSRA_TXC;
+-        }
+-        if (usart->csrb & USART_CSRB_DREIE) {
+-            qemu_set_irq(usart->dre_irq, 1);
+-        }
+         data = value;
+-        qemu_chr_fe_write_all(&usart->chr, &data, 1);
++        if (!usart->tx_shifting) {
++            /* Straight into the shift register: UDR stays empty */
++            usart->csra |= USART_CSRA_DRE;
++            avr_usart_tx_shift(usart, data);
++        } else {
++            if (usart->tx_buf_full) {
++                qemu_log_mask(LOG_GUEST_ERROR,
++                              "%s: UDR written while not empty\n", __func__);
++            }
++            usart->tx_buf = data;
++            usart->tx_buf_full = true;
++            usart->csra &= 0xff ^ USART_CSRA_DRE;
++        }
++        avr_usart_update_dre_irq(usart);
+         break;
+     case USART_CSRA:
+         mask = 0b01000011;
+@@ -261,6 +354,8 @@ static const MemoryRegionOps avr_usart_ops = {
+ 
+ static const Property avr_usart_properties[] = {
+     DEFINE_PROP_CHR("chardev", AVRUsartState, chr),
++    /* Enables frame timing; 0 transmits and receives instantly */
++    DEFINE_PROP_UINT64("cpu-frequency-hz", AVRUsartState, cpu_freq_hz, 0),
+ };
+ 
+ static void avr_usart_pr(void *opaque, int irq, int level)
+@@ -289,6 +384,9 @@ static void avr_usart_init(Object *obj)
+ static void avr_usart_realize(DeviceState *dev, Error **errp)
+ {
+     AVRUsartState *s = AVR_USART(dev);
++
++    s->tx_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, avr_usart_tx_timer_cb, s);
++    s->rx_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, avr_usart_rx_timer_cb, s);
+     qemu_chr_fe_set_handlers(&s->chr, avr_usart_can_receive,
+                              avr_usart_receive, NULL, NULL,
+                              s, NULL, true);
+diff --git a/hw/gpio/Kconfig b/hw/gpio/Kconfig
+index a209294..a38a242 100644
+--- a/hw/gpio/Kconfig
++++ b/hw/gpio/Kconfig
+@@ -30,3 +30,6 @@ config PCF8574
+ 
+ config ZAURUS_SCOOP
+     bool
++
++config AVR_GPIO
++    bool
+diff --git a/hw/gpio/avr_gpio.c b/hw/gpio/avr_gpio.c
+new file mode 100644
+index 0000000..1def2d7
+--- /dev/null
++++ b/hw/gpio/avr_gpio.c
+@@ -0,0 +1,216 @@
++/*
++ * AVR (ATmega) general purpose I/O port
++ *
++ * Models the PINx / DDRx / PORTx register triplet of an ATmega I/O port,
++ * including the "write one to PINx toggles PORTx" feature and the weak
++ * internal pull-ups.  Pin change interrupts and the global pull-up disable
++ * bit (MCUCR.PUD) are not modelled.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qapi/visitor.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/gpio/avr_gpio.h"
++#include "migration/vmstate.h"
++#include "trace.h"
++
++#define AVR_GPIO_PIN  0
++#define AVR_GPIO_DDR  1
++#define AVR_GPIO_PORT 2
++
++static uint8_t avr_gpio_pin_value(AVRGpioState *s)
++{
++    /*
++     * Output pins read back what they drive.  Input pins read the external
++     * level when something drives them, otherwise the pull-up level (an
++     * undriven input without pull-up is assumed to float low).
++     */
++    uint8_t in = (s->ext_driven & s->ext_level) |
++                 (~s->ext_driven & s->port);
++    return (s->ddr & s->port) | (~s->ddr & in);
++}
++
++static void avr_gpio_update_lines(AVRGpioState *s, uint8_t *last,
++                                  uint8_t value, qemu_irq *lines)
++{
++    uint8_t changed = *last ^ value;
++
++    *last = value;
++    for (int i = 0; i < AVR_GPIO_PINS; i++) {
++        if (changed & BIT(i)) {
++            qemu_set_irq(lines[i], !!(value & BIT(i)));
++        }
++    }
++}
++
++static void avr_gpio_update(AVRGpioState *s)
++{
++    /* Output enables first, so that listeners see a consistent picture. */
++    avr_gpio_update_lines(s, &s->oe_level, s->ddr, s->oe);
++    avr_gpio_update_lines(s, &s->pullup_level, ~s->ddr & s->port, s->pullup);
++    avr_gpio_update_lines(s, &s->out_level, s->ddr & s->port, s->out);
++}
++
++static uint64_t avr_gpio_read(void *opaque, hwaddr offset, unsigned size)
++{
++    AVRGpioState *s = opaque;
++    uint8_t val = 0;
++
++    switch (offset) {
++    case AVR_GPIO_PIN:
++        val = avr_gpio_pin_value(s);
++        break;
++    case AVR_GPIO_DDR:
++        val = s->ddr;
++        break;
++    case AVR_GPIO_PORT:
++        val = s->port;
++        break;
++    default:
++        g_assert_not_reached();
++    }
++    trace_avr_gpio_read(s->port_name ?: "?", offset, val);
++    return val;
++}
++
++static void avr_gpio_write(void *opaque, hwaddr offset, uint64_t value,
++                           unsigned size)
++{
++    AVRGpioState *s = opaque;
++    uint8_t val = value;
++
++    trace_avr_gpio_write(s->port_name ?: "?", offset, val);
++    switch (offset) {
++    case AVR_GPIO_PIN:
++        /* Writing a one to PINxn toggles PORTxn */
++        s->port ^= val;
++        break;
++    case AVR_GPIO_DDR:
++        s->ddr = val;
++        break;
++    case AVR_GPIO_PORT:
++        s->port = val;
++        break;
++    default:
++        g_assert_not_reached();
++    }
++    avr_gpio_update(s);
++}
++
++static const MemoryRegionOps avr_gpio_ops = {
++    .read = avr_gpio_read,
++    .write = avr_gpio_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = {
++        .min_access_size = 1,
++        .max_access_size = 1,
++    },
++};
++
++static void avr_gpio_set_input(void *opaque, int pin, int level)
++{
++    AVRGpioState *s = opaque;
++
++    s->ext_driven |= BIT(pin);
++    if (level) {
++        s->ext_level |= BIT(pin);
++    } else {
++        s->ext_level &= ~BIT(pin);
++    }
++}
++
++static void avr_gpio_reset(DeviceState *dev)
++{
++    AVRGpioState *s = AVR_GPIO(dev);
++
++    s->ddr = 0;
++    s->port = 0;
++    avr_gpio_update(s);
++}
++
++static void avr_gpio_get_reg(Object *obj, Visitor *v, const char *name,
++                             void *opaque, Error **errp)
++{
++    AVRGpioState *s = AVR_GPIO(obj);
++    uint8_t val;
++
++    if (!strcmp(name, "ddr")) {
++        val = s->ddr;
++    } else if (!strcmp(name, "port")) {
++        val = s->port;
++    } else {
++        val = avr_gpio_pin_value(s);
++    }
++    visit_type_uint8(v, name, &val, errp);
++}
++
++static void avr_gpio_init(Object *obj)
++{
++    AVRGpioState *s = AVR_GPIO(obj);
++    DeviceState *dev = DEVICE(obj);
++
++    memory_region_init_io(&s->mmio, obj, &avr_gpio_ops, s, TYPE_AVR_GPIO, 3);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->mmio);
++
++    qdev_init_gpio_in(dev, avr_gpio_set_input, AVR_GPIO_PINS);
++    qdev_init_gpio_out(dev, s->out, AVR_GPIO_PINS);
++    qdev_init_gpio_out_named(dev, s->pullup, "pullup", AVR_GPIO_PINS);
++    qdev_init_gpio_out_named(dev, s->oe, "oe", AVR_GPIO_PINS);
++
++    /* Read-only register views, handy for test harnesses (qom-get). */
++    object_property_add(obj, "ddr", "uint8", avr_gpio_get_reg,
++                        NULL, NULL, NULL);
++    object_property_add(obj, "port", "uint8", avr_gpio_get_reg,
++                        NULL, NULL, NULL);
++    object_property_add(obj, "pin", "uint8", avr_gpio_get_reg,
++                        NULL, NULL, NULL);
++}
++
++static const VMStateDescription vmstate_avr_gpio = {
++    .name = TYPE_AVR_GPIO,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT8(ddr, AVRGpioState),
++        VMSTATE_UINT8(port, AVRGpioState),
++        VMSTATE_UINT8(ext_driven, AVRGpioState),
++        VMSTATE_UINT8(ext_level, AVRGpioState),
++        VMSTATE_UINT8(out_level, AVRGpioState),
++        VMSTATE_UINT8(pullup_level, AVRGpioState),
++        VMSTATE_UINT8(oe_level, AVRGpioState),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const Property avr_gpio_properties[] = {
++    DEFINE_PROP_STRING("port-name", AVRGpioState, port_name),
++};
++
++static void avr_gpio_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    device_class_set_legacy_reset(dc, avr_gpio_reset);
++    device_class_set_props(dc, avr_gpio_properties);
++    dc->vmsd = &vmstate_avr_gpio;
++    /* Reason: mapped at a fixed address inside the MCU */
++    dc->user_creatable = false;
++}
++
++static const TypeInfo avr_gpio_types[] = {
++    {
++        .name          = TYPE_AVR_GPIO,
++        .parent        = TYPE_SYS_BUS_DEVICE,
++        .instance_size = sizeof(AVRGpioState),
++        .instance_init = avr_gpio_init,
++        .class_init    = avr_gpio_class_init,
++    },
++};
++
++DEFINE_TYPES(avr_gpio_types)
+diff --git a/hw/gpio/meson.build b/hw/gpio/meson.build
+index 6a67ee9..bb73a17 100644
+--- a/hw/gpio/meson.build
++++ b/hw/gpio/meson.build
+@@ -19,3 +19,4 @@ system_ss.add(when: 'CONFIG_ASPEED_SOC', if_true: files('aspeed_gpio.c'))
+ system_ss.add(when: 'CONFIG_ASPEED_SOC', if_true: files('aspeed_sgpio.c'))
+ system_ss.add(when: 'CONFIG_SIFIVE_GPIO', if_true: files('sifive_gpio.c'))
+ system_ss.add(when: 'CONFIG_PCF8574', if_true: files('pcf8574.c'))
++system_ss.add(when: 'CONFIG_AVR_GPIO', if_true: files('avr_gpio.c'))
+diff --git a/hw/gpio/trace-events b/hw/gpio/trace-events
+index cea896b..3272c8e 100644
+--- a/hw/gpio/trace-events
++++ b/hw/gpio/trace-events
+@@ -46,3 +46,7 @@ stm32l4x5_gpio_read(char *gpio, uint64_t addr) "GPIO%s addr: 0x%" PRIx64 " "
+ stm32l4x5_gpio_write(char *gpio, uint64_t addr, uint64_t data) "GPIO%s addr: 0x%" PRIx64 " val: 0x%" PRIx64 ""
+ stm32l4x5_gpio_update_idr(char *gpio, uint32_t old_idr, uint32_t new_idr) "GPIO%s from: 0x%x to: 0x%x"
+ stm32l4x5_gpio_pins(char *gpio, uint16_t disconnected, uint16_t high) "GPIO%s disconnected pins: 0x%x levels: 0x%x"
++
++# avr_gpio.c
++avr_gpio_read(const char *port, uint64_t offset, uint8_t value) "port %s read offset:%" PRIu64 " value:0x%02x"
++avr_gpio_write(const char *port, uint64_t offset, uint8_t value) "port %s write offset:%" PRIu64 " value:0x%02x"
+diff --git a/hw/nvram/Kconfig b/hw/nvram/Kconfig
+index 24cfc18..75d73a7 100644
+--- a/hw/nvram/Kconfig
++++ b/hw/nvram/Kconfig
+@@ -34,3 +34,6 @@ config XLNX_EFUSE_ZYNQMP
+ config XLNX_BBRAM
+     bool
+     select XLNX_EFUSE_CRC
++
++config AVR_EEPROM
++    bool
+diff --git a/hw/nvram/avr_eeprom.c b/hw/nvram/avr_eeprom.c
+new file mode 100644
+index 0000000..7244b13
+--- /dev/null
++++ b/hw/nvram/avr_eeprom.c
+@@ -0,0 +1,349 @@
++/*
++ * AVR (ATmega) data EEPROM
++ *
++ * Models EECR / EEDR / EEARL / EEARH:
++ *
++ *  - reads (EERE), and writes through the EEMPE -> EEPE timed sequence
++ *    (EEMPE self-clears four CPU cycles after being set)
++ *  - the three programming modes (EEPMn: erase+write, erase only, write
++ *    only) with their programming time, during which EEPE stays set and
++ *    EEAR / EERE / new writes are ignored
++ *  - the level triggered EE_READY interrupt (EERIE && !EEPE)
++ *  - contents survive resets; with a "drive" (raw image of exactly "size"
++ *    bytes) they also survive QEMU restarts and can be provisioned or
++ *    inspected by test harnesses.  Without a drive the EEPROM starts erased
++ *    (all 0xff), like a new part.
++ *
++ * Without icount, virtual time follows the host clock, so the four cycle
++ * EEMPE window would be unreliable; a 100 us window is used instead.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/host-utils.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qemu/units.h"
++#include "exec/icount.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/qdev-properties-system.h"
++#include "hw/nvram/avr_eeprom.h"
++#include "migration/vmstate.h"
++#include "system/block-backend.h"
++#include "trace.h"
++
++#define EE_EECR     0x0
++#define EE_EEDR     0x1
++#define EE_EEARL    0x2
++#define EE_EEARH    0x3
++#define EE_IOSIZE   0x4
++
++#define EECR_EERE   BIT(0)
++#define EECR_EEPE   BIT(1)
++#define EECR_EEMPE  BIT(2)
++#define EECR_EERIE  BIT(3)
++#define EECR_EEPM   0x30
++
++#define EEPM_ERASE_WRITE    0
++#define EEPM_ERASE_ONLY     1
++#define EEPM_WRITE_ONLY     2
++
++static void avr_eeprom_update_irq(AVREepromState *s)
++{
++    qemu_set_irq(s->irq, (s->eecr & EECR_EERIE) && !(s->eecr & EECR_EEPE));
++}
++
++static int64_t avr_eeprom_mpe_window_ns(AVREepromState *s)
++{
++    if (icount_enabled()) {
++        return muldiv64(4, NANOSECONDS_PER_SECOND, s->cpu_freq_hz);
++    }
++    return 100 * SCALE_US;
++}
++
++static void avr_eeprom_persist(AVREepromState *s, uint16_t addr)
++{
++    if (s->blk && blk_pwrite(s->blk, addr, 1, &s->mem[addr], 0) < 0) {
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "%s: failed to write back EEPROM byte 0x%x\n",
++                      __func__, addr);
++    }
++}
++
++static void avr_eeprom_complete(AVREepromState *s)
++{
++    uint8_t *cell = &s->mem[s->wr_addr];
++
++    switch (s->wr_mode) {
++    case EEPM_ERASE_WRITE:
++        *cell = s->wr_data;
++        break;
++    case EEPM_ERASE_ONLY:
++        *cell = 0xff;
++        break;
++    case EEPM_WRITE_ONLY:
++        /* Programming can only clear bits */
++        *cell &= s->wr_data;
++        break;
++    default:
++        break;
++    }
++    trace_avr_eeprom_write_done(s->wr_addr, *cell);
++    avr_eeprom_persist(s, s->wr_addr);
++    s->busy = false;
++    s->writes++;
++    s->eecr &= ~EECR_EEPE;
++    avr_eeprom_update_irq(s);
++}
++
++static void avr_eeprom_timer_cb(void *opaque)
++{
++    AVREepromState *s = opaque;
++
++    if (s->busy) {
++        avr_eeprom_complete(s);
++    }
++}
++
++static void avr_eeprom_start_write(AVREepromState *s)
++{
++    uint32_t time_us = s->write_time_us;
++
++    s->busy = true;
++    s->wr_addr = s->eear;
++    s->wr_data = s->eedr;
++    s->wr_mode = (s->eecr & EECR_EEPM) >> 4;
++    s->eecr |= EECR_EEPE;
++    if (s->wr_mode != EEPM_ERASE_WRITE) {
++        time_us /= 2;       /* 1.8 ms vs 3.4 ms on the ATmega328P */
++    }
++    trace_avr_eeprom_write_start(s->wr_addr, s->wr_data, s->wr_mode);
++    timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                        (int64_t)time_us * SCALE_US);
++    avr_eeprom_update_irq(s);
++}
++
++static void avr_eeprom_write_eecr(AVREepromState *s, uint8_t val)
++{
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    bool mpe_armed = (s->eecr & EECR_EEMPE) && now <= s->mpe_deadline_ns;
++
++    /* EERIE is always writable; EEPMn only while no write is in progress */
++    s->eecr = (s->eecr & ~EECR_EERIE) | (val & EECR_EERIE);
++    if (!s->busy) {
++        s->eecr = (s->eecr & ~EECR_EEPM) | (val & EECR_EEPM);
++    }
++
++    if (val & EECR_EEPE) {
++        if (s->busy) {
++            /* ignored: a write is already in progress */
++        } else if (mpe_armed) {
++            avr_eeprom_start_write(s);
++        } else {
++            qemu_log_mask(LOG_GUEST_ERROR,
++                          "%s: EEPE set without EEMPE within 4 cycles\n",
++                          __func__);
++        }
++        s->eecr &= ~EECR_EEMPE;
++    } else if (val & EECR_EEMPE) {
++        s->eecr |= EECR_EEMPE;
++        s->mpe_deadline_ns = now + avr_eeprom_mpe_window_ns(s);
++    } else {
++        s->eecr &= ~EECR_EEMPE;
++    }
++
++    if ((val & EECR_EERE) && !s->busy) {
++        s->eedr = s->mem[s->eear];
++        trace_avr_eeprom_read(s->eear, s->eedr);
++    }
++    avr_eeprom_update_irq(s);
++}
++
++static uint64_t avr_eeprom_read(void *opaque, hwaddr offset, unsigned size)
++{
++    AVREepromState *s = opaque;
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++
++    switch (offset) {
++    case EE_EECR:
++        if ((s->eecr & EECR_EEMPE) && now > s->mpe_deadline_ns) {
++            s->eecr &= ~EECR_EEMPE;
++        }
++        return s->eecr;
++    case EE_EEDR:
++        return s->eedr;
++    case EE_EEARL:
++        return s->eear & 0xff;
++    case EE_EEARH:
++        return s->eear >> 8;
++    default:
++        return 0;
++    }
++}
++
++static void avr_eeprom_write(void *opaque, hwaddr offset, uint64_t value,
++                             unsigned size)
++{
++    AVREepromState *s = opaque;
++    uint8_t val = value;
++
++    switch (offset) {
++    case EE_EECR:
++        avr_eeprom_write_eecr(s, val);
++        break;
++    case EE_EEDR:
++        s->eedr = val;
++        break;
++    case EE_EEARL:
++    case EE_EEARH:
++        if (s->busy) {
++            break;  /* EEAR cannot be changed during a write */
++        }
++        if (offset == EE_EEARL) {
++            s->eear = (s->eear & 0xff00) | val;
++        } else {
++            s->eear = (s->eear & 0x00ff) | (val << 8);
++        }
++        s->eear &= s->size - 1;
++        break;
++    default:
++        break;
++    }
++}
++
++static const MemoryRegionOps avr_eeprom_ops = {
++    .read = avr_eeprom_read,
++    .write = avr_eeprom_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 1, .max_access_size = 1 },
++};
++
++static void avr_eeprom_reset(DeviceState *dev)
++{
++    AVREepromState *s = AVR_EEPROM(dev);
++
++    /* A write in progress is allowed to finish; contents are retained */
++    if (s->busy) {
++        timer_del(s->timer);
++        avr_eeprom_complete(s);
++    }
++    s->eecr = 0;
++    s->eedr = 0;
++    s->eear = 0;
++    s->mpe_deadline_ns = 0;
++    avr_eeprom_update_irq(s);
++}
++
++static void avr_eeprom_int_ack(void *opaque, int irq, int level)
++{
++    /*
++     * EE_READY is level triggered: as long as EERIE is set and no write is
++     * in progress, the interrupt fires again after its vector was taken.
++     */
++    if (level) {
++        avr_eeprom_update_irq(opaque);
++    }
++}
++
++static void avr_eeprom_init(Object *obj)
++{
++    AVREepromState *s = AVR_EEPROM(obj);
++
++    memory_region_init_io(&s->mmio, obj, &avr_eeprom_ops, s, TYPE_AVR_EEPROM,
++                          EE_IOSIZE);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->mmio);
++    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
++    qdev_init_gpio_in_named(DEVICE(obj), avr_eeprom_int_ack, "int-ack", 1);
++    object_property_add_uint64_ptr(obj, "writes", &s->writes,
++                                   OBJ_PROP_FLAG_READ);
++}
++
++static void avr_eeprom_realize(DeviceState *dev, Error **errp)
++{
++    AVREepromState *s = AVR_EEPROM(dev);
++
++    if (!s->size || !is_power_of_2(s->size) || s->size > 64 * KiB) {
++        error_setg(errp, "avr-eeprom: size must be a power of 2 <= 64 KiB");
++        return;
++    }
++    if (!s->cpu_freq_hz || s->cpu_freq_hz > UINT32_MAX) {
++        error_setg(errp, "avr-eeprom: invalid cpu-frequency-hz");
++        return;
++    }
++
++    s->mem = g_malloc(s->size);
++    memset(s->mem, 0xff, s->size);
++
++    if (s->blk) {
++        int64_t len = blk_getlength(s->blk);
++
++        if (len != s->size) {
++            error_setg(errp, "avr-eeprom: backing image is %" PRId64
++                       " bytes, expected %" PRIu32, len, s->size);
++            return;
++        }
++        if (blk_set_perm(s->blk, BLK_PERM_CONSISTENT_READ | BLK_PERM_WRITE,
++                         BLK_PERM_ALL, errp) < 0) {
++            return;
++        }
++        if (blk_pread(s->blk, 0, s->size, s->mem, 0) < 0) {
++            error_setg(errp, "avr-eeprom: failed to read backing image");
++            return;
++        }
++    }
++    s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, avr_eeprom_timer_cb, s);
++}
++
++static const VMStateDescription vmstate_avr_eeprom = {
++    .name = TYPE_AVR_EEPROM,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_VBUFFER_UINT32(mem, AVREepromState, 0, NULL, size),
++        VMSTATE_UINT8(eecr, AVREepromState),
++        VMSTATE_UINT8(eedr, AVREepromState),
++        VMSTATE_UINT16(eear, AVREepromState),
++        VMSTATE_INT64(mpe_deadline_ns, AVREepromState),
++        VMSTATE_BOOL(busy, AVREepromState),
++        VMSTATE_UINT16(wr_addr, AVREepromState),
++        VMSTATE_UINT8(wr_data, AVREepromState),
++        VMSTATE_UINT8(wr_mode, AVREepromState),
++        VMSTATE_UINT64(writes, AVREepromState),
++        VMSTATE_TIMER_PTR(timer, AVREepromState),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const Property avr_eeprom_properties[] = {
++    DEFINE_PROP_UINT32("size", AVREepromState, size, 1024),
++    DEFINE_PROP_UINT64("cpu-frequency-hz", AVREepromState, cpu_freq_hz, 0),
++    DEFINE_PROP_UINT32("write-time-us", AVREepromState, write_time_us, 3400),
++    DEFINE_PROP_DRIVE("drive", AVREepromState, blk),
++};
++
++static void avr_eeprom_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    device_class_set_legacy_reset(dc, avr_eeprom_reset);
++    dc->realize = avr_eeprom_realize;
++    dc->vmsd = &vmstate_avr_eeprom;
++    device_class_set_props(dc, avr_eeprom_properties);
++    /* Reason: mapped at a fixed address inside the MCU */
++    dc->user_creatable = false;
++}
++
++static const TypeInfo avr_eeprom_types[] = {
++    {
++        .name          = TYPE_AVR_EEPROM,
++        .parent        = TYPE_SYS_BUS_DEVICE,
++        .instance_size = sizeof(AVREepromState),
++        .instance_init = avr_eeprom_init,
++        .class_init    = avr_eeprom_class_init,
++    },
++};
++
++DEFINE_TYPES(avr_eeprom_types)
+diff --git a/hw/nvram/meson.build b/hw/nvram/meson.build
+index 2634335..ff8b4cc 100644
+--- a/hw/nvram/meson.build
++++ b/hw/nvram/meson.build
+@@ -23,3 +23,4 @@ system_ss.add(when: 'CONFIG_ACPI', if_true: files('fw_cfg-acpi.c'))
+ system_ss.add(when: 'CONFIG_ASPEED_SOC', if_true: files(
+   'aspeed_otp.c',
+   ))
++system_ss.add(when: 'CONFIG_AVR_EEPROM', if_true: files('avr_eeprom.c'))
+diff --git a/hw/nvram/trace-events b/hw/nvram/trace-events
+index 7084bf7..841d721 100644
+--- a/hw/nvram/trace-events
++++ b/hw/nvram/trace-events
+@@ -22,3 +22,8 @@ fw_cfg_add_i64(uint16_t key_value, const char *key_name, uint64_t value) "key 0x
+ # mac_nvram.c
+ macio_nvram_read(uint32_t addr, uint8_t val) "read addr=0x%04"PRIx32" val=0x%02x"
+ macio_nvram_write(uint32_t addr, uint8_t val) "write addr=0x%04"PRIx32" val=0x%02x"
++
++# avr_eeprom.c
++avr_eeprom_read(uint16_t addr, uint8_t value) "read addr:0x%03x value:0x%02x"
++avr_eeprom_write_start(uint16_t addr, uint8_t value, uint8_t mode) "write start addr:0x%03x value:0x%02x mode:%u"
++avr_eeprom_write_done(uint16_t addr, uint8_t value) "write done addr:0x%03x value:0x%02x"
+diff --git a/hw/timer/Kconfig b/hw/timer/Kconfig
+index b3d823c..e21c797 100644
+--- a/hw/timer/Kconfig
++++ b/hw/timer/Kconfig
+@@ -63,5 +63,5 @@ config SSE_TIMER
+ config STELLARIS_GPTM
+     bool
+ 
+-config AVR_TIMER16
++config AVR_TIMER
+     bool
+diff --git a/hw/timer/avr_timer.c b/hw/timer/avr_timer.c
+new file mode 100644
+index 0000000..97c744a
+--- /dev/null
++++ b/hw/timer/avr_timer.c
+@@ -0,0 +1,852 @@
++/*
++ * AVR (ATmega) 8-bit and 16-bit timer/counter
++ *
++ * One model for Timer/Counter0/2 (8-bit) and Timer/Counter1/3/4/5 (16-bit):
++ *
++ *  - all waveform generation modes: normal, CTC, fast PWM, phase correct
++ *    PWM and phase and frequency correct PWM, with fixed, OCRnA or ICRn TOP
++ *  - overflow, output compare and (TOP-)capture flags, which are set
++ *    whether or not the interrupt is enabled (so firmware can poll them, as
++ *    Arduino's micros() does with TOV0), cleared by writing one or when the
++ *    CPU vectors to the interrupt ("int-ack" GPIO input)
++ *  - the output compare pins are summarised as a duty cycle that board
++ *    models can query with avr_timer_get_oc()
++ *
++ * Time is kept in CPU cycles derived from QEMU_CLOCK_VIRTUAL, so there is
++ * no rounding drift.  QEMU timer callbacks are only scheduled for flags
++ * that are currently clear: a free running PWM timer whose flags nobody
++ * clears costs nothing.
++ *
++ * Not modelled: external clock sources, input capture from the ICP pin,
++ * asynchronous operation of Timer/Counter2, prescaler reset (GTCCR), force
++ * output compare, and double buffering of OCRnx in PWM modes (updates take
++ * effect immediately rather than at TOP/BOTTOM).
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/host-utils.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/timer/avr_timer.h"
++#include "migration/vmstate.h"
++#include "trace.h"
++
++/* 16-bit timer register offsets */
++#define T16_CRA     0x0
++#define T16_CRB     0x1
++#define T16_CRC     0x2
++#define T16_CNTL    0x4
++#define T16_CNTH    0x5
++#define T16_ICRL    0x6
++#define T16_ICRH    0x7
++#define T16_OCRAL   0x8
++#define T16_IOSIZE  0xe
++
++/* 8-bit timer register offsets */
++#define T8_CRA      0x0
++#define T8_CRB      0x1
++#define T8_CNT      0x2
++#define T8_OCRA     0x3
++#define T8_OCRB     0x4
++#define T8_IOSIZE   0x5
++
++/* Interrupt flag / mask bits */
++#define INT_TOV     BIT(0)
++#define INT_OCA     BIT(1)
++#define INT_OCB     BIT(2)
++#define INT_OCC     BIT(3)
++#define INT_IC      BIT(5)
++
++#define CRB_CS      0x07
++#define NEVER       UINT64_MAX
++
++typedef enum {
++    KIND_NORMAL,
++    KIND_CTC,
++    KIND_FAST,
++    KIND_PC,        /* phase correct */
++    KIND_PFC,       /* phase and frequency correct */
++} AVRTimerKind;
++
++typedef enum {
++    TOP_MAX,
++    TOP_0FF,
++    TOP_1FF,
++    TOP_3FF,
++    TOP_OCRA,
++    TOP_ICR,
++} AVRTimerTopSrc;
++
++typedef struct {
++    AVRTimerKind kind;
++    AVRTimerTopSrc top;
++} AVRTimerMode;
++
++static const AVRTimerMode modes16[16] = {
++    [0]  = { KIND_NORMAL, TOP_MAX },
++    [1]  = { KIND_PC,     TOP_0FF },
++    [2]  = { KIND_PC,     TOP_1FF },
++    [3]  = { KIND_PC,     TOP_3FF },
++    [4]  = { KIND_CTC,    TOP_OCRA },
++    [5]  = { KIND_FAST,   TOP_0FF },
++    [6]  = { KIND_FAST,   TOP_1FF },
++    [7]  = { KIND_FAST,   TOP_3FF },
++    [8]  = { KIND_PFC,    TOP_ICR },
++    [9]  = { KIND_PFC,    TOP_OCRA },
++    [10] = { KIND_PC,     TOP_ICR },
++    [11] = { KIND_PC,     TOP_OCRA },
++    [12] = { KIND_CTC,    TOP_ICR },
++    [13] = { KIND_NORMAL, TOP_MAX },    /* reserved */
++    [14] = { KIND_FAST,   TOP_ICR },
++    [15] = { KIND_FAST,   TOP_OCRA },
++};
++
++static const AVRTimerMode modes8[8] = {
++    [0] = { KIND_NORMAL, TOP_MAX },
++    [1] = { KIND_PC,     TOP_MAX },
++    [2] = { KIND_CTC,    TOP_OCRA },
++    [3] = { KIND_FAST,   TOP_MAX },
++    [4] = { KIND_NORMAL, TOP_MAX },     /* reserved */
++    [5] = { KIND_PC,     TOP_OCRA },
++    [6] = { KIND_NORMAL, TOP_MAX },     /* reserved */
++    [7] = { KIND_FAST,   TOP_OCRA },
++};
++
++static const uint16_t prescaler_std[8] = { 0, 1, 8, 64, 256, 1024, 0, 0 };
++static const uint16_t prescaler_t2[8] = { 0, 1, 8, 32, 64, 128, 256, 1024 };
++
++static bool avr_timer_is16(AVRTimerState *s)
++{
++    return s->width == 16;
++}
++
++static uint8_t avr_timer_wgm(AVRTimerState *s)
++{
++    if (avr_timer_is16(s)) {
++        return (s->cra & 0x3) | ((s->crb & 0x18) >> 1);
++    }
++    return (s->cra & 0x3) | ((s->crb & 0x08) >> 1);
++}
++
++static const AVRTimerMode *avr_timer_mode(AVRTimerState *s)
++{
++    return avr_timer_is16(s) ? &modes16[avr_timer_wgm(s)]
++                             : &modes8[avr_timer_wgm(s)];
++}
++
++static uint32_t avr_timer_max(AVRTimerState *s)
++{
++    return avr_timer_is16(s) ? 0xffff : 0xff;
++}
++
++static uint32_t avr_timer_top(AVRTimerState *s)
++{
++    switch (avr_timer_mode(s)->top) {
++    case TOP_0FF:
++        return 0xff;
++    case TOP_1FF:
++        return 0x1ff;
++    case TOP_3FF:
++        return 0x3ff;
++    case TOP_OCRA:
++        return s->ocr[0];
++    case TOP_ICR:
++        return s->icr;
++    case TOP_MAX:
++    default:
++        return avr_timer_max(s);
++    }
++}
++
++static bool avr_timer_dual_slope(AVRTimerState *s)
++{
++    AVRTimerKind kind = avr_timer_mode(s)->kind;
++    return kind == KIND_PC || kind == KIND_PFC;
++}
++
++static unsigned avr_timer_divider(AVRTimerState *s)
++{
++    uint8_t cs = s->crb & CRB_CS;
++
++    if (!s->enabled) {
++        return 0;
++    }
++    return s->timer2_prescaler ? prescaler_t2[cs] : prescaler_std[cs];
++}
++
++static int64_t avr_timer_now_cycles(AVRTimerState *s)
++{
++    return muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
++                    s->cpu_freq_hz, NANOSECONDS_PER_SECOND);
++}
++
++static int64_t avr_timer_cycles_to_ns(AVRTimerState *s, int64_t cycles)
++{
++    /* Round up, so that the callback never runs before the event. */
++    return muldiv64(cycles, NANOSECONDS_PER_SECOND, s->cpu_freq_hz) + 1;
++}
++
++/* Number of timer ticks until the counter next holds @v, NEVER if never. */
++static uint64_t avr_timer_ticks_to(AVRTimerState *s, uint32_t v)
++{
++    uint32_t top = avr_timer_top(s);
++    uint32_t max = avr_timer_max(s);
++    uint32_t cnt = s->cnt;
++
++    if (cnt > top) {
++        /* TOP was moved below the counter: it runs up to MAX and wraps. */
++        if (v > cnt) {
++            return v - cnt;
++        }
++        if (v > top) {
++            return NEVER;
++        }
++        return (uint64_t)(max - cnt + 1) + v;
++    }
++    if (v > top) {
++        return NEVER;
++    }
++    if (avr_timer_dual_slope(s)) {
++        uint64_t period = 2ull * top, p, d1, d2;
++
++        if (!top) {
++            return NEVER;
++        }
++        p = s->down ? period - cnt : cnt;
++        /* @v is passed once counting up and once counting down */
++        d1 = (v + period - p) % period;
++        d2 = ((period - v) % period + period - p) % period;
++        return MIN(d1 ? d1 : period, d2 ? d2 : period);
++    } else {
++        uint64_t period = (uint64_t)top + 1;
++        uint64_t d = (v + period - cnt) % period;
++
++        return d ? d : period;
++    }
++}
++
++/* Advance the counter by @n ticks. */
++static void avr_timer_advance(AVRTimerState *s, uint64_t n)
++{
++    uint32_t top = avr_timer_top(s);
++    uint32_t max = avr_timer_max(s);
++
++    if (s->cnt > top) {
++        uint64_t to_wrap = max - s->cnt + 1;
++
++        if (n < to_wrap) {
++            s->cnt += n;
++            return;
++        }
++        n -= to_wrap;
++        s->cnt = 0;
++        s->down = false;
++    }
++    if (avr_timer_dual_slope(s)) {
++        uint64_t period = 2ull * top, p;
++
++        if (!top) {
++            s->cnt = 0;
++            s->down = false;
++            return;
++        }
++        p = s->down ? period - s->cnt : s->cnt;
++        p = (p + n) % period;
++        if (p < top) {
++            s->cnt = p;
++            s->down = false;
++        } else {
++            s->cnt = period - p;
++            s->down = true;
++        }
++    } else {
++        s->cnt = (s->cnt + n) % ((uint64_t)top + 1);
++        s->down = false;
++    }
++}
++
++/* Bring the counter up to date with the virtual clock. */
++static void avr_timer_sync(AVRTimerState *s)
++{
++    int64_t now = avr_timer_now_cycles(s);
++    unsigned div = avr_timer_divider(s);
++
++    if (div) {
++        uint64_t n = (now - s->base_cycle) / div;
++
++        if (n) {
++            avr_timer_advance(s, n);
++            s->base_cycle += n * div;
++        }
++    } else {
++        s->base_cycle = now;
++    }
++}
++
++static uint64_t avr_timer_ticks_to_event(AVRTimerState *s, uint8_t flag)
++{
++    const AVRTimerMode *mode = avr_timer_mode(s);
++    uint32_t top = avr_timer_top(s);
++    uint32_t max = avr_timer_max(s);
++
++    switch (flag) {
++    case INT_TOV:
++        switch (mode->kind) {
++        case KIND_NORMAL:
++            return avr_timer_ticks_to(s, 0);
++        case KIND_CTC:
++            /* TOV is only set if the counter passes MAX */
++            if (top == max) {
++                return avr_timer_ticks_to(s, 0);
++            }
++            return s->cnt > top ? max - s->cnt + 1 : NEVER;
++        case KIND_FAST:
++            return avr_timer_ticks_to(s, top);
++        case KIND_PC:
++        case KIND_PFC:
++            return avr_timer_ticks_to(s, 0);
++        }
++        g_assert_not_reached();
++    case INT_OCA:
++        return avr_timer_ticks_to(s, s->ocr[0]);
++    case INT_OCB:
++        return avr_timer_ticks_to(s, s->ocr[1]);
++    case INT_OCC:
++        return s->oc_channels > 2 ? avr_timer_ticks_to(s, s->ocr[2]) : NEVER;
++    case INT_IC:
++        /* ICFn is set at TOP when ICRn defines TOP */
++        return mode->top == TOP_ICR ? avr_timer_ticks_to(s, top) : NEVER;
++    default:
++        g_assert_not_reached();
++    }
++}
++
++static void avr_timer_schedule(AVRTimerState *s)
++{
++    static const uint8_t flags[] = { INT_TOV, INT_OCA, INT_OCB, INT_OCC,
++                                     INT_IC };
++    unsigned div = avr_timer_divider(s);
++    uint64_t best = NEVER;
++
++    s->due_flags = 0;
++    if (div) {
++        for (int i = 0; i < ARRAY_SIZE(flags); i++) {
++            uint64_t ticks;
++
++            if (s->ifr & flags[i]) {
++                continue;   /* already pending, nothing new to signal */
++            }
++            ticks = avr_timer_ticks_to_event(s, flags[i]);
++            if (ticks < best) {
++                best = ticks;
++                s->due_flags = flags[i];
++            } else if (ticks == best && ticks != NEVER) {
++                s->due_flags |= flags[i];
++            }
++        }
++    }
++    if (best == NEVER) {
++        timer_del(s->timer);
++        return;
++    }
++    s->due_cycle = s->base_cycle + best * div;
++    timer_mod(s->timer, avr_timer_cycles_to_ns(s, s->due_cycle));
++}
++
++static void avr_timer_update_irqs(AVRTimerState *s)
++{
++    static const uint8_t flag_of_irq[AVR_TIMER_IRQ_COUNT] = {
++        [AVR_TIMER_IRQ_CAPT]  = INT_IC,
++        [AVR_TIMER_IRQ_COMPA] = INT_OCA,
++        [AVR_TIMER_IRQ_COMPB] = INT_OCB,
++        [AVR_TIMER_IRQ_COMPC] = INT_OCC,
++        [AVR_TIMER_IRQ_OVF]   = INT_TOV,
++    };
++
++    for (int i = 0; i < AVR_TIMER_IRQ_COUNT; i++) {
++        qemu_set_irq(s->irq[i], !!(s->ifr & s->imsk & flag_of_irq[i]));
++    }
++}
++
++static void avr_timer_expire(void *opaque)
++{
++    AVRTimerState *s = opaque;
++
++    avr_timer_sync(s);
++    if (s->due_flags && avr_timer_now_cycles(s) >= s->due_cycle) {
++        trace_avr_timer_event(s->id, s->due_flags, s->cnt);
++        s->ifr |= s->due_flags;
++        avr_timer_update_irqs(s);
++    }
++    avr_timer_schedule(s);
++}
++
++static void avr_timer_oc_changed(AVRTimerState *s)
++{
++    notifier_list_notify(&s->oc_notifiers, s);
++}
++
++void avr_timer_add_oc_notifier(AVRTimerState *s, Notifier *n)
++{
++    notifier_list_add(&s->oc_notifiers, n);
++}
++
++static uint8_t avr_timer_com(AVRTimerState *s, unsigned ch)
++{
++    return (s->cra >> (6 - 2 * ch)) & 0x3;
++}
++
++void avr_timer_get_oc(AVRTimerState *s, unsigned ch, AVRTimerOC *oc)
++{
++    const AVRTimerMode *mode = avr_timer_mode(s);
++    uint8_t com = avr_timer_com(s, ch);
++    uint32_t top = avr_timer_top(s);
++    uint32_t ocr = s->ocr[ch];
++    unsigned div = avr_timer_divider(s);
++    uint64_t one = AVR_TIMER_DUTY_ONE;
++    uint64_t duty = 0;
++    uint64_t period_cycles = 0;
++    /* WGMn2 (8-bit) / WGMn3 (16-bit): lets COMnA=1 toggle OCnA in PWM modes */
++    bool wgm_hi = avr_timer_wgm(s) & (avr_timer_is16(s) ? 0x8 : 0x4);
++
++    memset(oc, 0, sizeof(*oc));
++    if (ch >= s->oc_channels || !com) {
++        return;
++    }
++
++    switch (mode->kind) {
++    case KIND_NORMAL:
++    case KIND_CTC:
++        /*
++         * Toggle gives a 50% square wave; clear/set on match settle to a
++         * static level after the first match.
++         */
++        duty = com == 1 ? one / 2 : (com == 3 ? one : 0);
++        period_cycles = com == 1 ? 2ull * (top + 1) * div : 0;
++        break;
++    case KIND_FAST:
++        if (com == 1) {
++            if (!(wgm_hi && ch == 0)) {
++                return;     /* normal port operation */
++            }
++            duty = one / 2;
++            period_cycles = 2ull * (top + 1) * div;
++            break;
++        }
++        /* Non-inverting: set at BOTTOM, cleared on compare match */
++        duty = ocr >= top ? one : (one * (ocr + 1)) / (top + 1);
++        if (com == 3) {
++            duty = one - duty;
++        }
++        period_cycles = (uint64_t)(top + 1) * div;
++        break;
++    case KIND_PC:
++    case KIND_PFC:
++        if (com == 1) {
++            if (!(wgm_hi && ch == 0)) {
++                return;
++            }
++            duty = one / 2;
++            period_cycles = 4ull * top * div;
++            break;
++        }
++        /* Non-inverting: cleared on match up-counting, set down-counting */
++        duty = top ? (ocr >= top ? one : (one * ocr) / top) : 0;
++        if (com == 3) {
++            duty = one - duty;
++        }
++        period_cycles = 2ull * top * div;
++        break;
++    }
++
++    oc->connected = true;
++    oc->duty = duty;
++    oc->period_ns = muldiv64(period_cycles, NANOSECONDS_PER_SECOND,
++                             s->cpu_freq_hz);
++}
++
++static void avr_timer_reset(DeviceState *dev)
++{
++    AVRTimerState *s = AVR_TIMER(dev);
++
++    s->cra = 0;
++    s->crb = 0;
++    s->crc = 0;
++    s->cnt = 0;
++    s->icr = 0;
++    memset(s->ocr, 0, sizeof(s->ocr));
++    s->temp = 0;
++    s->imsk = 0;
++    s->ifr = 0;
++    s->down = false;
++    s->base_cycle = avr_timer_now_cycles(s);
++    s->due_flags = 0;
++    timer_del(s->timer);
++    avr_timer_update_irqs(s);
++    avr_timer_oc_changed(s);
++}
++
++static uint64_t avr_timer_read(void *opaque, hwaddr offset, unsigned size)
++{
++    AVRTimerState *s = opaque;
++    uint8_t val = 0;
++
++    avr_timer_sync(s);
++    if (avr_timer_is16(s)) {
++        switch (offset) {
++        case T16_CRA:
++            val = s->cra;
++            break;
++        case T16_CRB:
++            val = s->crb;
++            break;
++        case T16_CRC:
++            val = s->crc;
++            break;
++        case T16_CNTL:
++            s->temp = s->cnt >> 8;
++            val = s->cnt;
++            break;
++        case T16_ICRL:
++            s->temp = s->icr >> 8;
++            val = s->icr;
++            break;
++        case T16_CNTH:
++        case T16_ICRH:
++            val = s->temp;
++            break;
++        default:
++            if (offset >= T16_OCRAL && offset < T16_IOSIZE) {
++                unsigned ch = (offset - T16_OCRAL) / 2;
++
++                /* OCR reads do not go through the temporary register */
++                val = (offset & 1) ? s->ocr[ch] >> 8 : s->ocr[ch];
++            }
++            break;
++        }
++    } else {
++        switch (offset) {
++        case T8_CRA:
++            val = s->cra;
++            break;
++        case T8_CRB:
++            val = s->crb;
++            break;
++        case T8_CNT:
++            val = s->cnt;
++            break;
++        case T8_OCRA:
++            val = s->ocr[0];
++            break;
++        case T8_OCRB:
++            val = s->ocr[1];
++            break;
++        }
++    }
++    trace_avr_timer_read(s->id, offset, val);
++    return val;
++}
++
++static void avr_timer_set_cnt(AVRTimerState *s, uint16_t cnt)
++{
++    s->cnt = cnt;
++    s->base_cycle = avr_timer_now_cycles(s);
++}
++
++static void avr_timer_write(void *opaque, hwaddr offset, uint64_t val64,
++                            unsigned size)
++{
++    AVRTimerState *s = opaque;
++    uint8_t val = val64;
++    uint8_t old_cs = s->crb & CRB_CS;
++    bool oc_changed = false;
++
++    trace_avr_timer_write(s->id, offset, val);
++
++    /* Account for everything that happened under the old configuration */
++    avr_timer_sync(s);
++
++    if (avr_timer_is16(s)) {
++        switch (offset) {
++        case T16_CRA:
++            s->cra = val;
++            oc_changed = true;
++            break;
++        case T16_CRB:
++            s->crb = val;
++            if (val & 0xc0) {
++                qemu_log_mask(LOG_UNIMP, "%s: input capture unsupported\n",
++                              __func__);
++            }
++            oc_changed = true;
++            break;
++        case T16_CRC:
++            s->crc = val;   /* force output compare: no effect modelled */
++            break;
++        case T16_CNTL:
++            avr_timer_set_cnt(s, (s->temp << 8) | val);
++            break;
++        case T16_ICRL:
++            s->icr = (s->temp << 8) | val;
++            oc_changed = true;
++            break;
++        case T16_CNTH:
++        case T16_ICRH:
++            s->temp = val;
++            break;
++        default:
++            if (offset >= T16_OCRAL && offset < T16_IOSIZE) {
++                unsigned ch = (offset - T16_OCRAL) / 2;
++
++                if (offset & 1) {
++                    s->temp = val;
++                } else {
++                    s->ocr[ch] = (s->temp << 8) | val;
++                    oc_changed = true;
++                }
++            }
++            break;
++        }
++    } else {
++        switch (offset) {
++        case T8_CRA:
++            s->cra = val;
++            oc_changed = true;
++            break;
++        case T8_CRB:
++            /* FOCnA/FOCnB (bits 7..6) are strobes and read as zero */
++            s->crb = val & 0x3f;
++            oc_changed = true;
++            break;
++        case T8_CNT:
++            avr_timer_set_cnt(s, val);
++            break;
++        case T8_OCRA:
++            s->ocr[0] = val;
++            oc_changed = true;
++            break;
++        case T8_OCRB:
++            s->ocr[1] = val;
++            oc_changed = true;
++            break;
++        }
++    }
++
++    if ((s->crb & CRB_CS) != old_cs) {
++        if ((s->crb & CRB_CS) >= 6 && !s->timer2_prescaler) {
++            qemu_log_mask(LOG_UNIMP, "%s: external clock unsupported\n",
++                          __func__);
++        }
++        /* The prescaler phase restarts with the new clock selection */
++        s->base_cycle = avr_timer_now_cycles(s);
++    }
++    avr_timer_schedule(s);
++    if (oc_changed) {
++        avr_timer_oc_changed(s);
++    }
++}
++
++static uint64_t avr_timer_imsk_read(void *opaque, hwaddr offset,
++                                    unsigned size)
++{
++    AVRTimerState *s = opaque;
++
++    return s->imsk;
++}
++
++static void avr_timer_imsk_write(void *opaque, hwaddr offset, uint64_t val,
++                                 unsigned size)
++{
++    AVRTimerState *s = opaque;
++
++    trace_avr_timer_write_imsk(s->id, val);
++    s->imsk = val;
++    avr_timer_update_irqs(s);
++}
++
++static uint64_t avr_timer_ifr_read(void *opaque, hwaddr offset, unsigned size)
++{
++    AVRTimerState *s = opaque;
++
++    /* Flags may be due but not yet delivered by the QEMU timer */
++    avr_timer_sync(s);
++    if (s->due_flags && avr_timer_now_cycles(s) >= s->due_cycle) {
++        avr_timer_expire(s);
++    }
++    return s->ifr;
++}
++
++static void avr_timer_ifr_write(void *opaque, hwaddr offset, uint64_t val,
++                                unsigned size)
++{
++    AVRTimerState *s = opaque;
++
++    trace_avr_timer_write_ifr(s->id, val);
++    avr_timer_sync(s);
++    /* Flags are cleared by writing a logical one */
++    s->ifr &= ~val;
++    avr_timer_update_irqs(s);
++    avr_timer_schedule(s);
++}
++
++static void avr_timer_int_ack(void *opaque, int irq, int level)
++{
++    static const uint8_t flag_of_irq[AVR_TIMER_IRQ_COUNT] = {
++        [AVR_TIMER_IRQ_CAPT]  = INT_IC,
++        [AVR_TIMER_IRQ_COMPA] = INT_OCA,
++        [AVR_TIMER_IRQ_COMPB] = INT_OCB,
++        [AVR_TIMER_IRQ_COMPC] = INT_OCC,
++        [AVR_TIMER_IRQ_OVF]   = INT_TOV,
++    };
++    AVRTimerState *s = opaque;
++
++    if (!level) {
++        return;
++    }
++    /* Executing the interrupt vector clears the flag in hardware */
++    avr_timer_sync(s);
++    s->ifr &= ~flag_of_irq[irq];
++    avr_timer_update_irqs(s);
++    avr_timer_schedule(s);
++}
++
++static void avr_timer_power_reduction(void *opaque, int irq, int level)
++{
++    AVRTimerState *s = opaque;
++
++    /* Clock gated while the PRR bit is set; registers keep their values */
++    avr_timer_sync(s);
++    s->enabled = !level;
++    s->base_cycle = avr_timer_now_cycles(s);
++    avr_timer_schedule(s);
++    avr_timer_oc_changed(s);
++}
++
++static const MemoryRegionOps avr_timer_ops = {
++    .read = avr_timer_read,
++    .write = avr_timer_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 1, .max_access_size = 1 },
++};
++
++static const MemoryRegionOps avr_timer_imsk_ops = {
++    .read = avr_timer_imsk_read,
++    .write = avr_timer_imsk_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 1, .max_access_size = 1 },
++};
++
++static const MemoryRegionOps avr_timer_ifr_ops = {
++    .read = avr_timer_ifr_read,
++    .write = avr_timer_ifr_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 1, .max_access_size = 1 },
++};
++
++static void avr_timer_init(Object *obj)
++{
++    AVRTimerState *s = AVR_TIMER(obj);
++
++    for (int i = 0; i < AVR_TIMER_IRQ_COUNT; i++) {
++        sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq[i]);
++    }
++    qdev_init_gpio_in(DEVICE(obj), avr_timer_power_reduction, 1);
++    qdev_init_gpio_in_named(DEVICE(obj), avr_timer_int_ack, "int-ack",
++                            AVR_TIMER_IRQ_COUNT);
++    notifier_list_init(&s->oc_notifiers);
++    s->enabled = true;
++}
++
++static void avr_timer_realize(DeviceState *dev, Error **errp)
++{
++    AVRTimerState *s = AVR_TIMER(dev);
++    Object *obj = OBJECT(dev);
++
++    if (!s->cpu_freq_hz || s->cpu_freq_hz > UINT32_MAX) {
++        error_setg(errp, "avr-timer: invalid cpu-frequency-hz");
++        return;
++    }
++    if (s->width != 8 && s->width != 16) {
++        error_setg(errp, "avr-timer: width must be 8 or 16");
++        return;
++    }
++    if (s->oc_channels < 2 || s->oc_channels > AVR_TIMER_OC_CHANNELS ||
++        (s->oc_channels > 2 && s->width != 16)) {
++        error_setg(errp, "avr-timer: invalid oc-channels");
++        return;
++    }
++
++    memory_region_init_io(&s->iomem, obj, &avr_timer_ops, s, TYPE_AVR_TIMER,
++                          avr_timer_is16(s) ? T16_IOSIZE : T8_IOSIZE);
++    memory_region_init_io(&s->imsk_iomem, obj, &avr_timer_imsk_ops, s,
++                          "avr-timer-intmask", 1);
++    memory_region_init_io(&s->ifr_iomem, obj, &avr_timer_ifr_ops, s,
++                          "avr-timer-intflag", 1);
++    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
++    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->imsk_iomem);
++    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->ifr_iomem);
++
++    s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, avr_timer_expire, s);
++}
++
++static const VMStateDescription vmstate_avr_timer = {
++    .name = TYPE_AVR_TIMER,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_BOOL(enabled, AVRTimerState),
++        VMSTATE_UINT8(cra, AVRTimerState),
++        VMSTATE_UINT8(crb, AVRTimerState),
++        VMSTATE_UINT8(crc, AVRTimerState),
++        VMSTATE_UINT16(cnt, AVRTimerState),
++        VMSTATE_UINT16(icr, AVRTimerState),
++        VMSTATE_UINT16_ARRAY(ocr, AVRTimerState, AVR_TIMER_OC_CHANNELS),
++        VMSTATE_UINT8(temp, AVRTimerState),
++        VMSTATE_UINT8(imsk, AVRTimerState),
++        VMSTATE_UINT8(ifr, AVRTimerState),
++        VMSTATE_INT64(base_cycle, AVRTimerState),
++        VMSTATE_BOOL(down, AVRTimerState),
++        VMSTATE_INT64(due_cycle, AVRTimerState),
++        VMSTATE_UINT8(due_flags, AVRTimerState),
++        VMSTATE_TIMER_PTR(timer, AVRTimerState),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const Property avr_timer_properties[] = {
++    DEFINE_PROP_UINT8("id", AVRTimerState, id, 0),
++    DEFINE_PROP_UINT8("width", AVRTimerState, width, 16),
++    DEFINE_PROP_UINT8("oc-channels", AVRTimerState, oc_channels, 2),
++    DEFINE_PROP_BOOL("timer2-prescaler", AVRTimerState, timer2_prescaler,
++                     false),
++    DEFINE_PROP_UINT64("cpu-frequency-hz", AVRTimerState, cpu_freq_hz, 0),
++};
++
++static void avr_timer_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    device_class_set_legacy_reset(dc, avr_timer_reset);
++    dc->realize = avr_timer_realize;
++    dc->vmsd = &vmstate_avr_timer;
++    device_class_set_props(dc, avr_timer_properties);
++    /* Reason: mapped at a fixed address inside the MCU */
++    dc->user_creatable = false;
++}
++
++static const TypeInfo avr_timer_types[] = {
++    {
++        .name          = TYPE_AVR_TIMER,
++        .parent        = TYPE_SYS_BUS_DEVICE,
++        .instance_size = sizeof(AVRTimerState),
++        .instance_init = avr_timer_init,
++        .class_init    = avr_timer_class_init,
++    },
++};
++
++DEFINE_TYPES(avr_timer_types)
+diff --git a/hw/timer/avr_timer16.c b/hw/timer/avr_timer16.c
+deleted file mode 100644
+index 1a65a61..0000000
+--- a/hw/timer/avr_timer16.c
++++ /dev/null
+@@ -1,620 +0,0 @@
+-/*
+- * AVR 16-bit timer
+- *
+- * Copyright (c) 2018 University of Kent
+- * Author: Ed Robbins
+- *
+- * This library is free software; you can redistribute it and/or
+- * modify it under the terms of the GNU Lesser General Public
+- * License as published by the Free Software Foundation; either
+- * version 2.1 of the License, or (at your option) any later version.
+- *
+- * This library is distributed in the hope that it will be useful,
+- * but WITHOUT ANY WARRANTY; without even the implied warranty of
+- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+- * Lesser General Public License for more details.
+- *
+- * You should have received a copy of the GNU Lesser General Public
+- * License along with this library; if not, see
+- * <http://www.gnu.org/licenses/lgpl-2.1.html>
+- */
+-
+-/*
+- * Driver for 16 bit timers on 8 bit AVR devices.
+- * Note:
+- * ATmega640/V-1280/V-1281/V-2560/V-2561/V timers 1, 3, 4 and 5 are 16 bit
+- */
+-
+-/*
+- * XXX TODO: Power Reduction Register support
+- *           prescaler pause support
+- *           PWM modes, GPIO, output capture pins, input compare pin
+- */
+-
+-#include "qemu/osdep.h"
+-#include "qapi/error.h"
+-#include "qemu/log.h"
+-#include "hw/core/irq.h"
+-#include "hw/core/qdev-properties.h"
+-#include "hw/timer/avr_timer16.h"
+-#include "trace.h"
+-
+-/* Register offsets */
+-#define T16_CRA     0x0
+-#define T16_CRB     0x1
+-#define T16_CRC     0x2
+-#define T16_CNTL    0x4
+-#define T16_CNTH    0x5
+-#define T16_ICRL    0x6
+-#define T16_ICRH    0x7
+-#define T16_OCRAL   0x8
+-#define T16_OCRAH   0x9
+-#define T16_OCRBL   0xa
+-#define T16_OCRBH   0xb
+-#define T16_OCRCL   0xc
+-#define T16_OCRCH   0xd
+-
+-/* Field masks */
+-#define T16_CRA_WGM01   0x3
+-#define T16_CRA_COMC    0xc
+-#define T16_CRA_COMB    0x30
+-#define T16_CRA_COMA    0xc0
+-#define T16_CRA_OC_CONF \
+-    (T16_CRA_COMA | T16_CRA_COMB | T16_CRA_COMC)
+-
+-#define T16_CRB_CS      0x7
+-#define T16_CRB_WGM23   0x18
+-#define T16_CRB_ICES    0x40
+-#define T16_CRB_ICNC    0x80
+-
+-#define T16_CRC_FOCC    0x20
+-#define T16_CRC_FOCB    0x40
+-#define T16_CRC_FOCA    0x80
+-
+-/* Fields masks both TIMSK and TIFR (interrupt mask/flag registers) */
+-#define T16_INT_TOV    0x1 /* Timer overflow */
+-#define T16_INT_OCA    0x2 /* Output compare A */
+-#define T16_INT_OCB    0x4 /* Output compare B */
+-#define T16_INT_OCC    0x8 /* Output compare C */
+-#define T16_INT_IC     0x20 /* Input capture */
+-
+-/* Clock source values */
+-#define T16_CLKSRC_STOPPED     0
+-#define T16_CLKSRC_DIV1        1
+-#define T16_CLKSRC_DIV8        2
+-#define T16_CLKSRC_DIV64       3
+-#define T16_CLKSRC_DIV256      4
+-#define T16_CLKSRC_DIV1024     5
+-#define T16_CLKSRC_EXT_FALLING 6
+-#define T16_CLKSRC_EXT_RISING  7
+-
+-/* Timer mode values (not including PWM modes) */
+-#define T16_MODE_NORMAL     0
+-#define T16_MODE_CTC_OCRA   4
+-#define T16_MODE_CTC_ICR    12
+-
+-/* Accessors */
+-#define CLKSRC(t16) (t16->crb & T16_CRB_CS)
+-#define MODE(t16)   (((t16->crb & T16_CRB_WGM23) >> 1) | \
+-                     (t16->cra & T16_CRA_WGM01))
+-#define CNT(t16)    VAL16(t16->cntl, t16->cnth)
+-#define OCRA(t16)   VAL16(t16->ocral, t16->ocrah)
+-#define OCRB(t16)   VAL16(t16->ocrbl, t16->ocrbh)
+-#define OCRC(t16)   VAL16(t16->ocrcl, t16->ocrch)
+-#define ICR(t16)    VAL16(t16->icrl, t16->icrh)
+-
+-/* Helper macros */
+-#define VAL16(l, h) ((h << 8) | l)
+-#define DB_PRINT(fmt, args...) /* Nothing */
+-
+-static inline int64_t avr_timer16_ns_to_ticks(AVRTimer16State *t16, int64_t t)
+-{
+-    if (t16->period_ns == 0) {
+-        return 0;
+-    }
+-    return t / t16->period_ns;
+-}
+-
+-static void avr_timer16_update_cnt(AVRTimer16State *t16)
+-{
+-    uint16_t cnt;
+-    cnt = avr_timer16_ns_to_ticks(t16, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) -
+-                                       t16->reset_time_ns);
+-    t16->cntl = (uint8_t)(cnt & 0xff);
+-    t16->cnth = (uint8_t)((cnt & 0xff00) >> 8);
+-}
+-
+-static inline void avr_timer16_recalc_reset_time(AVRTimer16State *t16)
+-{
+-    t16->reset_time_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) -
+-                         CNT(t16) * t16->period_ns;
+-}
+-
+-static void avr_timer16_clock_reset(AVRTimer16State *t16)
+-{
+-    t16->cntl = 0;
+-    t16->cnth = 0;
+-    t16->reset_time_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+-}
+-
+-static void avr_timer16_clksrc_update(AVRTimer16State *t16)
+-{
+-    uint16_t divider = 0;
+-    switch (CLKSRC(t16)) {
+-    case T16_CLKSRC_EXT_FALLING:
+-    case T16_CLKSRC_EXT_RISING:
+-        qemu_log_mask(LOG_UNIMP, "%s: external clock source unsupported\n",
+-                      __func__);
+-        break;
+-    case T16_CLKSRC_STOPPED:
+-        break;
+-    case T16_CLKSRC_DIV1:
+-        divider = 1;
+-        break;
+-    case T16_CLKSRC_DIV8:
+-        divider = 8;
+-        break;
+-    case T16_CLKSRC_DIV64:
+-        divider = 64;
+-        break;
+-    case T16_CLKSRC_DIV256:
+-        divider = 256;
+-        break;
+-    case T16_CLKSRC_DIV1024:
+-        divider = 1024;
+-        break;
+-    default:
+-        break;
+-    }
+-    if (divider) {
+-        t16->freq_hz = t16->cpu_freq_hz / divider;
+-        t16->period_ns = NANOSECONDS_PER_SECOND / t16->freq_hz;
+-        trace_avr_timer16_clksrc_update(t16->freq_hz, t16->period_ns,
+-                                        (uint64_t)(1e6 / t16->freq_hz));
+-    }
+-}
+-
+-static void avr_timer16_set_alarm(AVRTimer16State *t16)
+-{
+-    if (CLKSRC(t16) == T16_CLKSRC_EXT_FALLING ||
+-        CLKSRC(t16) == T16_CLKSRC_EXT_RISING ||
+-        CLKSRC(t16) == T16_CLKSRC_STOPPED) {
+-        /* Timer is disabled or set to external clock source (unsupported) */
+-        return;
+-    }
+-
+-    uint64_t alarm_offset = 0xffff;
+-    enum NextInterrupt next_interrupt = OVERFLOW;
+-
+-    switch (MODE(t16)) {
+-    case T16_MODE_NORMAL:
+-        /* Normal mode */
+-        if (OCRA(t16) < alarm_offset && OCRA(t16) > CNT(t16) &&
+-            (t16->imsk & T16_INT_OCA)) {
+-            alarm_offset = OCRA(t16);
+-            next_interrupt = COMPA;
+-        }
+-        break;
+-    case T16_MODE_CTC_OCRA:
+-        /* CTC mode, top = ocra */
+-        if (OCRA(t16) < alarm_offset && OCRA(t16) > CNT(t16)) {
+-            alarm_offset = OCRA(t16);
+-            next_interrupt = COMPA;
+-        }
+-       break;
+-    case T16_MODE_CTC_ICR:
+-        /* CTC mode, top = icr */
+-        if (ICR(t16) < alarm_offset && ICR(t16) > CNT(t16)) {
+-            alarm_offset = ICR(t16);
+-            next_interrupt = CAPT;
+-        }
+-        if (OCRA(t16) < alarm_offset && OCRA(t16) > CNT(t16) &&
+-            (t16->imsk & T16_INT_OCA)) {
+-            alarm_offset = OCRA(t16);
+-            next_interrupt = COMPA;
+-        }
+-        break;
+-    default:
+-        qemu_log_mask(LOG_UNIMP, "%s: pwm modes are unsupported\n",
+-                      __func__);
+-        return;
+-    }
+-    if (OCRB(t16) < alarm_offset && OCRB(t16) > CNT(t16) &&
+-        (t16->imsk & T16_INT_OCB)) {
+-        alarm_offset = OCRB(t16);
+-        next_interrupt = COMPB;
+-    }
+-    if (OCRC(t16) < alarm_offset && OCRB(t16) > CNT(t16) &&
+-        (t16->imsk & T16_INT_OCC)) {
+-        alarm_offset = OCRB(t16);
+-        next_interrupt = COMPC;
+-    }
+-    alarm_offset -= CNT(t16);
+-
+-    t16->next_interrupt = next_interrupt;
+-    uint64_t alarm_ns =
+-        t16->reset_time_ns + ((CNT(t16) + alarm_offset) * t16->period_ns);
+-    timer_mod(t16->timer, alarm_ns);
+-
+-    trace_avr_timer16_next_alarm(alarm_offset * t16->period_ns);
+-}
+-
+-static void avr_timer16_interrupt(void *opaque)
+-{
+-    AVRTimer16State *t16 = opaque;
+-    uint8_t mode = MODE(t16);
+-
+-    avr_timer16_update_cnt(t16);
+-
+-    if (CLKSRC(t16) == T16_CLKSRC_EXT_FALLING ||
+-        CLKSRC(t16) == T16_CLKSRC_EXT_RISING ||
+-        CLKSRC(t16) == T16_CLKSRC_STOPPED) {
+-        /* Timer is disabled or set to external clock source (unsupported) */
+-        return;
+-    }
+-
+-    trace_avr_timer16_interrupt_count(CNT(t16));
+-
+-    /* Counter overflow */
+-    if (t16->next_interrupt == OVERFLOW) {
+-        trace_avr_timer16_interrupt_overflow("counter 0xffff");
+-        avr_timer16_clock_reset(t16);
+-        if (t16->imsk & T16_INT_TOV) {
+-            t16->ifr |= T16_INT_TOV;
+-            qemu_set_irq(t16->ovf_irq, 1);
+-        }
+-    }
+-    /* Check for ocra overflow in CTC mode */
+-    if (mode == T16_MODE_CTC_OCRA && t16->next_interrupt == COMPA) {
+-        trace_avr_timer16_interrupt_overflow("CTC OCRA");
+-        avr_timer16_clock_reset(t16);
+-    }
+-    /* Check for icr overflow in CTC mode */
+-    if (mode == T16_MODE_CTC_ICR && t16->next_interrupt == CAPT) {
+-        trace_avr_timer16_interrupt_overflow("CTC ICR");
+-        avr_timer16_clock_reset(t16);
+-        if (t16->imsk & T16_INT_IC) {
+-            t16->ifr |= T16_INT_IC;
+-            qemu_set_irq(t16->capt_irq, 1);
+-        }
+-    }
+-    /* Check for output compare interrupts */
+-    if (t16->imsk & T16_INT_OCA && t16->next_interrupt == COMPA) {
+-        t16->ifr |= T16_INT_OCA;
+-        qemu_set_irq(t16->compa_irq, 1);
+-    }
+-    if (t16->imsk & T16_INT_OCB && t16->next_interrupt == COMPB) {
+-        t16->ifr |= T16_INT_OCB;
+-        qemu_set_irq(t16->compb_irq, 1);
+-    }
+-    if (t16->imsk & T16_INT_OCC && t16->next_interrupt == COMPC) {
+-        t16->ifr |= T16_INT_OCC;
+-        qemu_set_irq(t16->compc_irq, 1);
+-    }
+-    avr_timer16_set_alarm(t16);
+-}
+-
+-static void avr_timer16_reset(DeviceState *dev)
+-{
+-    AVRTimer16State *t16 = AVR_TIMER16(dev);
+-
+-    avr_timer16_clock_reset(t16);
+-    avr_timer16_clksrc_update(t16);
+-    avr_timer16_set_alarm(t16);
+-
+-    qemu_set_irq(t16->capt_irq, 0);
+-    qemu_set_irq(t16->compa_irq, 0);
+-    qemu_set_irq(t16->compb_irq, 0);
+-    qemu_set_irq(t16->compc_irq, 0);
+-    qemu_set_irq(t16->ovf_irq, 0);
+-}
+-
+-static uint64_t avr_timer16_read(void *opaque, hwaddr offset, unsigned size)
+-{
+-    assert(size == 1);
+-    AVRTimer16State *t16 = opaque;
+-    uint8_t retval = 0;
+-
+-    switch (offset) {
+-    case T16_CRA:
+-        retval = t16->cra;
+-        break;
+-    case T16_CRB:
+-        retval = t16->crb;
+-        break;
+-    case T16_CRC:
+-        retval = t16->crc;
+-        break;
+-    case T16_CNTL:
+-        avr_timer16_update_cnt(t16);
+-        t16->rtmp = t16->cnth;
+-        retval = t16->cntl;
+-        break;
+-    case T16_CNTH:
+-        retval = t16->rtmp;
+-        break;
+-    case T16_ICRL:
+-        /*
+-         * The timer copies cnt to icr when the input capture pin changes
+-         * state or when the analog comparator has a match. We don't
+-         * emulate this behaviour. We do support it's use for defining a
+-         * TOP value in T16_MODE_CTC_ICR
+-         */
+-        t16->rtmp = t16->icrh;
+-        retval = t16->icrl;
+-        break;
+-    case T16_ICRH:
+-        retval = t16->rtmp;
+-        break;
+-    case T16_OCRAL:
+-        retval = t16->ocral;
+-        break;
+-    case T16_OCRAH:
+-        retval = t16->ocrah;
+-        break;
+-    case T16_OCRBL:
+-        retval = t16->ocrbl;
+-        break;
+-    case T16_OCRBH:
+-        retval = t16->ocrbh;
+-        break;
+-    case T16_OCRCL:
+-        retval = t16->ocrcl;
+-        break;
+-    case T16_OCRCH:
+-        retval = t16->ocrch;
+-        break;
+-    default:
+-        break;
+-    }
+-    trace_avr_timer16_read(offset, retval);
+-
+-    return (uint64_t)retval;
+-}
+-
+-static void avr_timer16_write(void *opaque, hwaddr offset,
+-                              uint64_t val64, unsigned size)
+-{
+-    assert(size == 1);
+-    AVRTimer16State *t16 = opaque;
+-    uint8_t val8 = (uint8_t)val64;
+-    uint8_t prev_clk_src = CLKSRC(t16);
+-
+-    trace_avr_timer16_write(offset, val8);
+-
+-    switch (offset) {
+-    case T16_CRA:
+-        t16->cra = val8;
+-        if (t16->cra & T16_CRA_OC_CONF) {
+-            qemu_log_mask(LOG_UNIMP, "%s: output compare pins unsupported\n",
+-                          __func__);
+-        }
+-        break;
+-    case T16_CRB:
+-        t16->crb = val8;
+-        if (t16->crb & T16_CRB_ICNC) {
+-            qemu_log_mask(LOG_UNIMP,
+-                          "%s: input capture noise canceller unsupported\n",
+-                          __func__);
+-        }
+-        if (t16->crb & T16_CRB_ICES) {
+-            qemu_log_mask(LOG_UNIMP, "%s: input capture unsupported\n",
+-                          __func__);
+-        }
+-        if (CLKSRC(t16) != prev_clk_src) {
+-            avr_timer16_clksrc_update(t16);
+-            if (prev_clk_src == T16_CLKSRC_STOPPED) {
+-                t16->reset_time_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+-            }
+-        }
+-        break;
+-    case T16_CRC:
+-        t16->crc = val8;
+-        qemu_log_mask(LOG_UNIMP, "%s: output compare pins unsupported\n",
+-                      __func__);
+-        break;
+-    case T16_CNTL:
+-        /*
+-         * CNT is the 16-bit counter value, it must be read/written via
+-         * a temporary register (rtmp) to make the read/write atomic.
+-         */
+-        /* ICR also has this behaviour, and shares rtmp */
+-        /*
+-         * Writing CNT blocks compare matches for one clock cycle.
+-         * Writing CNT to TOP or to an OCR value (if in use) will
+-         * skip the relevant interrupt
+-         */
+-        t16->cntl = val8;
+-        t16->cnth = t16->rtmp;
+-        avr_timer16_recalc_reset_time(t16);
+-        break;
+-    case T16_CNTH:
+-        t16->rtmp = val8;
+-        break;
+-    case T16_ICRL:
+-        /* ICR can only be written in mode T16_MODE_CTC_ICR */
+-        if (MODE(t16) == T16_MODE_CTC_ICR) {
+-            t16->icrl = val8;
+-            t16->icrh = t16->rtmp;
+-        }
+-        break;
+-    case T16_ICRH:
+-        if (MODE(t16) == T16_MODE_CTC_ICR) {
+-            t16->rtmp = val8;
+-        }
+-        break;
+-    case T16_OCRAL:
+-        /*
+-         * OCRn cause the relevant output compare flag to be raised, and
+-         * trigger an interrupt, when CNT is equal to the value here
+-         */
+-        t16->ocral = val8;
+-        break;
+-    case T16_OCRAH:
+-        t16->ocrah = val8;
+-        break;
+-    case T16_OCRBL:
+-        t16->ocrbl = val8;
+-        break;
+-    case T16_OCRBH:
+-        t16->ocrbh = val8;
+-        break;
+-    case T16_OCRCL:
+-        t16->ocrcl = val8;
+-        break;
+-    case T16_OCRCH:
+-        t16->ocrch = val8;
+-        break;
+-    default:
+-        break;
+-    }
+-    avr_timer16_set_alarm(t16);
+-}
+-
+-static uint64_t avr_timer16_imsk_read(void *opaque,
+-                                      hwaddr offset,
+-                                      unsigned size)
+-{
+-    assert(size == 1);
+-    AVRTimer16State *t16 = opaque;
+-    trace_avr_timer16_read_imsk(offset ? 0 : t16->imsk);
+-    if (offset != 0) {
+-        return 0;
+-    }
+-    return t16->imsk;
+-}
+-
+-static void avr_timer16_imsk_write(void *opaque, hwaddr offset,
+-                                   uint64_t val64, unsigned size)
+-{
+-    assert(size == 1);
+-    AVRTimer16State *t16 = opaque;
+-    trace_avr_timer16_write_imsk(val64);
+-    if (offset != 0) {
+-        return;
+-    }
+-    t16->imsk = (uint8_t)val64;
+-}
+-
+-static uint64_t avr_timer16_ifr_read(void *opaque,
+-                                     hwaddr offset,
+-                                     unsigned size)
+-{
+-    assert(size == 1);
+-    AVRTimer16State *t16 = opaque;
+-    trace_avr_timer16_read_ifr(offset ? 0 : t16->ifr);
+-    if (offset != 0) {
+-        return 0;
+-    }
+-    return t16->ifr;
+-}
+-
+-static void avr_timer16_ifr_write(void *opaque, hwaddr offset,
+-                                  uint64_t val64, unsigned size)
+-{
+-    assert(size == 1);
+-    AVRTimer16State *t16 = opaque;
+-    trace_avr_timer16_write_imsk(val64);
+-    if (offset != 0) {
+-        return;
+-    }
+-    t16->ifr = (uint8_t)val64;
+-}
+-
+-static const MemoryRegionOps avr_timer16_ops = {
+-    .read = avr_timer16_read,
+-    .write = avr_timer16_write,
+-    .endianness = DEVICE_NATIVE_ENDIAN,
+-    .impl = {.max_access_size = 1}
+-};
+-
+-static const MemoryRegionOps avr_timer16_imsk_ops = {
+-    .read = avr_timer16_imsk_read,
+-    .write = avr_timer16_imsk_write,
+-    .endianness = DEVICE_NATIVE_ENDIAN,
+-    .impl = {.max_access_size = 1}
+-};
+-
+-static const MemoryRegionOps avr_timer16_ifr_ops = {
+-    .read = avr_timer16_ifr_read,
+-    .write = avr_timer16_ifr_write,
+-    .endianness = DEVICE_NATIVE_ENDIAN,
+-    .impl = {.max_access_size = 1}
+-};
+-
+-static const Property avr_timer16_properties[] = {
+-    DEFINE_PROP_UINT8("id", struct AVRTimer16State, id, 0),
+-    DEFINE_PROP_UINT64("cpu-frequency-hz", struct AVRTimer16State,
+-                       cpu_freq_hz, 0),
+-};
+-
+-static void avr_timer16_pr(void *opaque, int irq, int level)
+-{
+-    AVRTimer16State *s = AVR_TIMER16(opaque);
+-
+-    s->enabled = !level;
+-
+-    if (!s->enabled) {
+-        avr_timer16_reset(DEVICE(s));
+-    }
+-}
+-
+-static void avr_timer16_init(Object *obj)
+-{
+-    AVRTimer16State *s = AVR_TIMER16(obj);
+-
+-    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->capt_irq);
+-    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->compa_irq);
+-    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->compb_irq);
+-    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->compc_irq);
+-    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->ovf_irq);
+-
+-    memory_region_init_io(&s->iomem, obj, &avr_timer16_ops,
+-                          s, "avr-timer16", 0xe);
+-    memory_region_init_io(&s->imsk_iomem, obj, &avr_timer16_imsk_ops,
+-                          s, "avr-timer16-intmask", 0x1);
+-    memory_region_init_io(&s->ifr_iomem, obj, &avr_timer16_ifr_ops,
+-                          s, "avr-timer16-intflag", 0x1);
+-
+-    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
+-    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->imsk_iomem);
+-    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->ifr_iomem);
+-    qdev_init_gpio_in(DEVICE(s), avr_timer16_pr, 1);
+-}
+-
+-static void avr_timer16_realize(DeviceState *dev, Error **errp)
+-{
+-    AVRTimer16State *s = AVR_TIMER16(dev);
+-
+-    if (s->cpu_freq_hz == 0) {
+-        error_setg(errp, "AVR timer16: cpu-frequency-hz property must be set");
+-        return;
+-    }
+-
+-    s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, avr_timer16_interrupt, s);
+-    s->enabled = true;
+-}
+-
+-static void avr_timer16_class_init(ObjectClass *klass, const void *data)
+-{
+-    DeviceClass *dc = DEVICE_CLASS(klass);
+-
+-    device_class_set_legacy_reset(dc, avr_timer16_reset);
+-    dc->realize = avr_timer16_realize;
+-    device_class_set_props(dc, avr_timer16_properties);
+-}
+-
+-static const TypeInfo avr_timer16_info = {
+-    .name          = TYPE_AVR_TIMER16,
+-    .parent        = TYPE_SYS_BUS_DEVICE,
+-    .instance_size = sizeof(AVRTimer16State),
+-    .instance_init = avr_timer16_init,
+-    .class_init    = avr_timer16_class_init,
+-};
+-
+-static void avr_timer16_register_types(void)
+-{
+-    type_register_static(&avr_timer16_info);
+-}
+-
+-type_init(avr_timer16_register_types)
+diff --git a/hw/timer/meson.build b/hw/timer/meson.build
+index 201b5d8..d19d06a 100644
+--- a/hw/timer/meson.build
++++ b/hw/timer/meson.build
+@@ -33,4 +33,4 @@ system_ss.add(when: 'CONFIG_XILINX', if_true: files('xilinx_timer.c'))
+ specific_ss.add(when: 'CONFIG_IBEX', if_true: files('ibex_timer.c'))
+ system_ss.add(when: 'CONFIG_SIFIVE_PWM', if_true: files('sifive_pwm.c'))
+ 
+-system_ss.add(when: 'CONFIG_AVR_TIMER16', if_true: files('avr_timer16.c'))
++system_ss.add(when: 'CONFIG_AVR_TIMER', if_true: files('avr_timer.c'))
+diff --git a/hw/timer/trace-events b/hw/timer/trace-events
+index 634ba1d..e736f2d 100644
+--- a/hw/timer/trace-events
++++ b/hw/timer/trace-events
+@@ -76,16 +76,12 @@ bcm2835_systmr_read(uint64_t offset, uint64_t data) "timer read: offset 0x%" PRI
+ bcm2835_systmr_write(uint64_t offset, uint32_t data) "timer write: offset 0x%" PRIx64 " data 0x%" PRIx32
+ bcm2835_systmr_run(unsigned id, uint64_t delay_us) "timer #%u expiring in %"PRIu64" us"
+ 
+-# avr_timer16.c
+-avr_timer16_read(uint8_t addr, uint8_t value) "timer16 read addr:%u value:%u"
+-avr_timer16_read_ifr(uint8_t value) "timer16 read addr:ifr value:%u"
+-avr_timer16_read_imsk(uint8_t value) "timer16 read addr:imsk value:%u"
+-avr_timer16_write(uint8_t addr, uint8_t value) "timer16 write addr:%u value:%u"
+-avr_timer16_write_imsk(uint8_t value) "timer16 write addr:imsk value:%u"
+-avr_timer16_interrupt_count(uint8_t cnt) "count: %u"
+-avr_timer16_interrupt_overflow(const char *reason) "overflow: %s"
+-avr_timer16_next_alarm(uint64_t delay_ns) "next alarm: %" PRIu64 " ns from now"
+-avr_timer16_clksrc_update(uint64_t freq_hz, uint64_t period_ns, uint64_t delay_s) "timer frequency: %" PRIu64 " Hz, period: %" PRIu64 " ns (%" PRId64 " us)"
++# avr_timer.c
++avr_timer_read(uint8_t id, uint64_t offset, uint8_t value) "timer%u read offset:0x%" PRIx64 " value:0x%02x"
++avr_timer_write(uint8_t id, uint64_t offset, uint8_t value) "timer%u write offset:0x%" PRIx64 " value:0x%02x"
++avr_timer_write_imsk(uint8_t id, uint64_t value) "timer%u write TIMSK:0x%02" PRIx64
++avr_timer_write_ifr(uint8_t id, uint64_t value) "timer%u write TIFR:0x%02" PRIx64
++avr_timer_event(uint8_t id, uint8_t flags, uint16_t cnt) "timer%u flags:0x%02x cnt:%u"
+ 
+ # sse_counter.c
+ sse_counter_control_read(uint64_t offset, uint64_t data, unsigned size) "SSE system counter control frame read: offset 0x%" PRIx64 " data 0x%" PRIx64 " size %u"
+diff --git a/hw/watchdog/Kconfig b/hw/watchdog/Kconfig
+index 55f77c5..6354b6b 100644
+--- a/hw/watchdog/Kconfig
++++ b/hw/watchdog/Kconfig
+@@ -28,3 +28,6 @@ config WDT_SBSA
+ config ALLWINNER_WDT
+     bool
+     select PTIMER
++
++config AVR_WDT
++    bool
+diff --git a/hw/watchdog/avr_wdt.c b/hw/watchdog/avr_wdt.c
+new file mode 100644
+index 0000000..7c5f171
+--- /dev/null
++++ b/hw/watchdog/avr_wdt.c
+@@ -0,0 +1,340 @@
++/*
++ * AVR (ATmega) watchdog timer and MCU status register
++ *
++ * Models WDTCSR and MCUSR of the ATmega48/88/168/328 style watchdog:
++ *
++ *  - time-outs of 2K..1024K cycles of the 128 kHz watchdog oscillator
++ *    (16 ms .. 8 s), restarted by the WDR instruction ("wdr" GPIO input,
++ *    wired to the CPU's "wdr" output) and by changes of the configuration
++ *  - interrupt mode, system reset mode and interrupt-then-reset mode
++ *    (WDIE is cleared when the interrupt is vectored, "int-ack" GPIO)
++ *  - the WDCE timed sequence needed to clear WDE or change the prescaler
++ *  - MCUSR reset cause flags.  A watchdog reset sets WDRF, and while WDRF
++ *    is set WDE is forced on: after a watchdog reset the watchdog keeps
++ *    running with the shortest time-out until the firmware clears WDRF and
++ *    disables it (the classic AVR "watchdog reset loop" pitfall).
++ *  - the WDTON fuse ("wdton" property): always-on system reset mode
++ *
++ * The "reset-count" and "irq-count" properties report how often the
++ * watchdog fired, so test harnesses can assert that firmware never hangs.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/host-utils.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "exec/icount.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/watchdog/avr_wdt.h"
++#include "migration/vmstate.h"
++#include "system/runstate.h"
++#include "trace.h"
++
++#define WDTCSR_WDP_LO   0x07
++#define WDTCSR_WDE      BIT(3)
++#define WDTCSR_WDCE     BIT(4)
++#define WDTCSR_WDP3     BIT(5)
++#define WDTCSR_WDIE     BIT(6)
++#define WDTCSR_WDIF     BIT(7)
++
++#define MCUSR_PORF      BIT(0)
++#define MCUSR_EXTRF     BIT(1)
++#define MCUSR_BORF      BIT(2)
++#define MCUSR_WDRF      BIT(3)
++
++static unsigned avr_wdt_prescaler(AVRWdtState *s)
++{
++    unsigned wdp = (s->wdtcsr & WDTCSR_WDP_LO) |
++                   ((s->wdtcsr & WDTCSR_WDP3) ? 8 : 0);
++
++    /* WDP values above 9 are reserved */
++    return MIN(wdp, 9);
++}
++
++static bool avr_wdt_reset_enabled(AVRWdtState *s)
++{
++    return s->wdton || (s->wdtcsr & WDTCSR_WDE);
++}
++
++static bool avr_wdt_running(AVRWdtState *s)
++{
++    return avr_wdt_reset_enabled(s) || (s->wdtcsr & WDTCSR_WDIE);
++}
++
++static int64_t avr_wdt_timeout_ns(AVRWdtState *s)
++{
++    uint64_t osc_cycles = 2048ull << avr_wdt_prescaler(s);
++
++    return muldiv64(osc_cycles, NANOSECONDS_PER_SECOND, s->osc_hz);
++}
++
++static void avr_wdt_restart(AVRWdtState *s)
++{
++    if (!avr_wdt_running(s)) {
++        timer_del(s->timer);
++        return;
++    }
++    s->expire_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                   avr_wdt_timeout_ns(s);
++    timer_mod(s->timer, s->expire_ns);
++}
++
++static void avr_wdt_update_irq(AVRWdtState *s)
++{
++    qemu_set_irq(s->irq, (s->wdtcsr & WDTCSR_WDIF) &&
++                         (s->wdtcsr & WDTCSR_WDIE));
++}
++
++static void avr_wdt_expire(void *opaque)
++{
++    AVRWdtState *s = opaque;
++
++    if (s->wdtcsr & WDTCSR_WDIE) {
++        /* Interrupt mode, or first stage of interrupt-and-reset mode */
++        trace_avr_wdt_timeout_irq();
++        s->irq_count++;
++        s->wdtcsr |= WDTCSR_WDIF;
++        avr_wdt_update_irq(s);
++        avr_wdt_restart(s);
++    } else if (avr_wdt_reset_enabled(s)) {
++        trace_avr_wdt_timeout_reset();
++        qemu_log_mask(LOG_GUEST_ERROR, "avr-wdt: watchdog time-out, "
++                      "resetting the MCU\n");
++        s->reset_count++;
++        s->wdt_reset_pending = true;
++        timer_del(s->timer);
++        qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
++    }
++}
++
++static int64_t avr_wdt_window_ns(AVRWdtState *s)
++{
++    if (icount_enabled()) {
++        return muldiv64(4, NANOSECONDS_PER_SECOND, s->cpu_freq_hz);
++    }
++    return 100 * SCALE_US;
++}
++
++static void avr_wdt_write_wdtcsr(AVRWdtState *s, uint8_t val)
++{
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    bool change_enabled = now <= s->wdce_deadline_ns;
++    uint8_t old = s->wdtcsr;
++    uint8_t cfg_mask = WDTCSR_WDE | WDTCSR_WDP3 | WDTCSR_WDP_LO;
++    uint8_t cfg;
++
++    s->wdce_deadline_ns = 0;
++
++    /* WDIF is cleared by writing one */
++    if (val & WDTCSR_WDIF) {
++        s->wdtcsr &= ~WDTCSR_WDIF;
++    }
++    /* WDIE can always be written */
++    s->wdtcsr = (s->wdtcsr & ~WDTCSR_WDIE) | (val & WDTCSR_WDIE);
++
++    if ((val & (WDTCSR_WDCE | WDTCSR_WDE)) == (WDTCSR_WDCE | WDTCSR_WDE)) {
++        /* Start of the timed sequence: next write may change everything */
++        s->wdce_deadline_ns = now + avr_wdt_window_ns(s);
++        s->wdtcsr |= WDTCSR_WDE | WDTCSR_WDCE;
++    } else {
++        s->wdtcsr &= ~WDTCSR_WDCE;
++    }
++
++    cfg = val & cfg_mask;
++    if (change_enabled) {
++        s->wdtcsr = (s->wdtcsr & ~cfg_mask) | cfg;
++    } else if (cfg & WDTCSR_WDE) {
++        /* WDE can be set at any time, but the prescaler is protected */
++        s->wdtcsr |= WDTCSR_WDE;
++    }
++    if (s->mcusr & MCUSR_WDRF) {
++        /* WDE is overridden by WDRF */
++        s->wdtcsr |= WDTCSR_WDE;
++    }
++
++    trace_avr_wdt_write(val, s->wdtcsr);
++    avr_wdt_update_irq(s);
++    if ((old ^ s->wdtcsr) & (cfg_mask | WDTCSR_WDIE)) {
++        avr_wdt_restart(s);
++    }
++}
++
++static uint64_t avr_wdt_wdtcsr_read(void *opaque, hwaddr offset,
++                                    unsigned size)
++{
++    AVRWdtState *s = opaque;
++
++    if (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) > s->wdce_deadline_ns) {
++        s->wdtcsr &= ~WDTCSR_WDCE;
++    }
++    return s->wdtcsr;
++}
++
++static void avr_wdt_wdtcsr_write(void *opaque, hwaddr offset, uint64_t val,
++                                 unsigned size)
++{
++    avr_wdt_write_wdtcsr(opaque, val);
++}
++
++static uint64_t avr_wdt_mcusr_read(void *opaque, hwaddr offset,
++                                   unsigned size)
++{
++    AVRWdtState *s = opaque;
++
++    return s->mcusr;
++}
++
++static void avr_wdt_mcusr_write(void *opaque, hwaddr offset, uint64_t val,
++                                unsigned size)
++{
++    AVRWdtState *s = opaque;
++
++    /* Flags can only be cleared by software */
++    s->mcusr &= val & 0x0f;
++}
++
++static const MemoryRegionOps avr_wdt_wdtcsr_ops = {
++    .read = avr_wdt_wdtcsr_read,
++    .write = avr_wdt_wdtcsr_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 1, .max_access_size = 1 },
++};
++
++static const MemoryRegionOps avr_wdt_mcusr_ops = {
++    .read = avr_wdt_mcusr_read,
++    .write = avr_wdt_mcusr_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 1, .max_access_size = 1 },
++};
++
++static void avr_wdt_wdr(void *opaque, int irq, int level)
++{
++    AVRWdtState *s = opaque;
++
++    if (level) {
++        trace_avr_wdt_wdr();
++        avr_wdt_restart(s);
++    }
++}
++
++static void avr_wdt_int_ack(void *opaque, int irq, int level)
++{
++    AVRWdtState *s = opaque;
++
++    if (!level) {
++        return;
++    }
++    s->wdtcsr &= ~WDTCSR_WDIF;
++    if (avr_wdt_reset_enabled(s)) {
++        /* Interrupt-and-reset mode: the next time-out resets */
++        s->wdtcsr &= ~WDTCSR_WDIE;
++    }
++    avr_wdt_update_irq(s);
++}
++
++static void avr_wdt_reset(DeviceState *dev)
++{
++    AVRWdtState *s = AVR_WDT(dev);
++
++    if (!s->powered_on) {
++        s->mcusr = MCUSR_PORF;
++        s->powered_on = true;
++    } else if (s->wdt_reset_pending) {
++        s->mcusr |= MCUSR_WDRF;
++    } else {
++        s->mcusr |= MCUSR_EXTRF;
++    }
++    s->wdt_reset_pending = false;
++
++    /* After reset WDE reflects WDRF, the prescaler selects 16 ms */
++    s->wdtcsr = (s->mcusr & MCUSR_WDRF) ? WDTCSR_WDE : 0;
++    s->wdce_deadline_ns = 0;
++    avr_wdt_update_irq(s);
++    avr_wdt_restart(s);
++}
++
++static void avr_wdt_init(Object *obj)
++{
++    AVRWdtState *s = AVR_WDT(obj);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
++
++    memory_region_init_io(&s->wdtcsr_mmio, obj, &avr_wdt_wdtcsr_ops, s,
++                          "avr-wdt-wdtcsr", 1);
++    memory_region_init_io(&s->mcusr_mmio, obj, &avr_wdt_mcusr_ops, s,
++                          "avr-wdt-mcusr", 1);
++    sysbus_init_mmio(sbd, &s->wdtcsr_mmio);
++    sysbus_init_mmio(sbd, &s->mcusr_mmio);
++    sysbus_init_irq(sbd, &s->irq);
++    qdev_init_gpio_in_named(DEVICE(obj), avr_wdt_wdr, "wdr", 1);
++    qdev_init_gpio_in_named(DEVICE(obj), avr_wdt_int_ack, "int-ack", 1);
++
++    object_property_add_uint32_ptr(obj, "reset-count", &s->reset_count,
++                                   OBJ_PROP_FLAG_READ);
++    object_property_add_uint32_ptr(obj, "irq-count", &s->irq_count,
++                                   OBJ_PROP_FLAG_READ);
++    object_property_add_uint8_ptr(obj, "mcusr", &s->mcusr,
++                                  OBJ_PROP_FLAG_READ);
++}
++
++static void avr_wdt_realize(DeviceState *dev, Error **errp)
++{
++    AVRWdtState *s = AVR_WDT(dev);
++
++    if (!s->cpu_freq_hz || s->cpu_freq_hz > UINT32_MAX || !s->osc_hz) {
++        error_setg(errp, "avr-wdt: invalid clock frequencies");
++        return;
++    }
++    s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, avr_wdt_expire, s);
++}
++
++static const VMStateDescription vmstate_avr_wdt = {
++    .name = TYPE_AVR_WDT,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT8(wdtcsr, AVRWdtState),
++        VMSTATE_UINT8(mcusr, AVRWdtState),
++        VMSTATE_INT64(wdce_deadline_ns, AVRWdtState),
++        VMSTATE_INT64(expire_ns, AVRWdtState),
++        VMSTATE_BOOL(powered_on, AVRWdtState),
++        VMSTATE_BOOL(wdt_reset_pending, AVRWdtState),
++        VMSTATE_UINT32(reset_count, AVRWdtState),
++        VMSTATE_UINT32(irq_count, AVRWdtState),
++        VMSTATE_TIMER_PTR(timer, AVRWdtState),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const Property avr_wdt_properties[] = {
++    DEFINE_PROP_UINT64("cpu-frequency-hz", AVRWdtState, cpu_freq_hz, 0),
++    DEFINE_PROP_UINT32("osc-hz", AVRWdtState, osc_hz, 128000),
++    DEFINE_PROP_BOOL("wdton", AVRWdtState, wdton, false),
++};
++
++static void avr_wdt_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    device_class_set_legacy_reset(dc, avr_wdt_reset);
++    dc->realize = avr_wdt_realize;
++    dc->vmsd = &vmstate_avr_wdt;
++    device_class_set_props(dc, avr_wdt_properties);
++    /* Reason: mapped at a fixed address inside the MCU */
++    dc->user_creatable = false;
++}
++
++static const TypeInfo avr_wdt_types[] = {
++    {
++        .name          = TYPE_AVR_WDT,
++        .parent        = TYPE_SYS_BUS_DEVICE,
++        .instance_size = sizeof(AVRWdtState),
++        .instance_init = avr_wdt_init,
++        .class_init    = avr_wdt_class_init,
++    },
++};
++
++DEFINE_TYPES(avr_wdt_types)
+diff --git a/hw/watchdog/meson.build b/hw/watchdog/meson.build
+index 5edae65..4b13970 100644
+--- a/hw/watchdog/meson.build
++++ b/hw/watchdog/meson.build
+@@ -9,3 +9,4 @@ system_ss.add(when: 'CONFIG_WDT_IMX2', if_true: files('wdt_imx2.c'))
+ system_ss.add(when: 'CONFIG_K230_WDT', if_true: files('k230_wdt.c'))
+ system_ss.add(when: 'CONFIG_WDT_SBSA', if_true: files('sbsa_gwdt.c'))
+ specific_ss.add(when: 'CONFIG_PSERIES', if_true: files('spapr_watchdog.c'))
++system_ss.add(when: 'CONFIG_AVR_WDT', if_true: files('avr_wdt.c'))
+diff --git a/hw/watchdog/trace-events b/hw/watchdog/trace-events
+index b388f7b..78111d4 100644
+--- a/hw/watchdog/trace-events
++++ b/hw/watchdog/trace-events
+@@ -51,3 +51,9 @@ sbsa_gwdt_control_write(uint64_t addr, uint64_t value) "[0x%" PRIx64 "] <- 0x%"
+ sbsa_gwdt_ws0_asserted(void) "WS0 signal is asserted"
+ sbsa_gwdt_ws1_asserted(void) "WS1 signal is asserted"
+ sbsa_gwdt_reset(void) "reset watchdog to default state"
++
++# avr_wdt.c
++avr_wdt_write(uint8_t value, uint8_t wdtcsr) "write 0x%02x -> WDTCSR 0x%02x"
++avr_wdt_wdr(void) "WDR"
++avr_wdt_timeout_irq(void) "time-out: interrupt"
++avr_wdt_timeout_reset(void) "time-out: system reset"
+diff --git a/include/hw/adc/avr_adc.h b/include/hw/adc/avr_adc.h
+new file mode 100644
+index 0000000..2a115cd
+--- /dev/null
++++ b/include/hw/adc/avr_adc.h
+@@ -0,0 +1,70 @@
++/*
++ * AVR (ATmega) 10-bit successive approximation ADC
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_ADC_AVR_ADC_H
++#define HW_ADC_AVR_ADC_H
++
++#include "hw/core/sysbus.h"
++#include "qemu/timer.h"
++#include "qom/object.h"
++
++#define TYPE_AVR_ADC "avr-adc"
++OBJECT_DECLARE_SIMPLE_TYPE(AVRAdcState, AVR_ADC)
++
++#define AVR_ADC_CHANNELS 16
++
++/*
++ * Analog input source: returns the voltage on single-ended input @channel
++ * (0..7 are the ADCn pins) in microvolts at the current virtual time.
++ */
++typedef uint32_t (*AVRAdcInputFn)(void *opaque, unsigned channel);
++
++struct AVRAdcState {
++    /*< private >*/
++    SysBusDevice parent_obj;
++
++    /*< public >*/
++    MemoryRegion mmio;
++    QEMUTimer *timer;
++    qemu_irq irq;
++
++    AVRAdcInputFn input_fn;
++    void *input_opaque;
++
++    /* properties */
++    uint64_t cpu_freq_hz;
++    uint32_t avcc_uv;           /* AVCC supply */
++    uint32_t aref_uv;           /* voltage on the AREF pin */
++    uint32_t vbg_uv;            /* internal bandgap reference */
++    uint32_t noise_lsb;         /* peak uniform noise added to results */
++    uint32_t noise_seed;
++    uint32_t input_uv[AVR_ADC_CHANNELS]; /* used without an input source */
++
++    bool enabled;               /* false while held in power reduction */
++
++    /* registers */
++    uint16_t data;              /* ADCH:ADCL as visible to the CPU */
++    uint8_t adcsra;
++    uint8_t adcsrb;
++    uint8_t admux;
++    uint8_t didr0;
++    uint8_t didr1;
++    bool data_locked;           /* ADCL was read, ADCH not yet */
++
++    /* conversion in progress */
++    bool converting;
++    int64_t conv_end_ns;        /* virtual time the conversion completes */
++    bool first;                 /* first conversion after enabling */
++    uint8_t conv_admux;         /* ADMUX latched at conversion start */
++    uint16_t sample;            /* result of the current conversion */
++    uint32_t rng;
++    uint64_t conversions;       /* statistics */
++};
++
++void avr_adc_set_input_source(AVRAdcState *s, AVRAdcInputFn fn,
++                              void *opaque);
++
++#endif /* HW_ADC_AVR_ADC_H */
+diff --git a/include/hw/char/avr_usart.h b/include/hw/char/avr_usart.h
+index 8af7a5d..a0e8c3b 100644
+--- a/include/hw/char/avr_usart.h
++++ b/include/hw/char/avr_usart.h
+@@ -24,6 +24,7 @@
+ 
+ #include "hw/core/sysbus.h"
+ #include "chardev/char-fe.h"
++#include "qemu/timer.h"
+ #include "qom/object.h"
+ 
+ /* Offsets of registers. */
+@@ -38,6 +39,7 @@
+ #define USART_CSRA_RXC    (1 << 7)
+ #define USART_CSRA_TXC    (1 << 6)
+ #define USART_CSRA_DRE    (1 << 5)
++#define USART_CSRA_U2X    (1 << 1)
+ #define USART_CSRA_MPCM   (1 << 0)
+ 
+ #define USART_CSRB_RXCIE  (1 << 7)
+@@ -53,6 +55,7 @@
+ #define USART_CSRC_MSEL0  (1 << 6)
+ #define USART_CSRC_PM1    (1 << 5)
+ #define USART_CSRC_PM0    (1 << 4)
++#define USART_CSRC_USBS   (1 << 3)
+ #define USART_CSRC_CSZ1   (1 << 2)
+ #define USART_CSRC_CSZ0   (1 << 1)
+ 
+@@ -87,6 +90,18 @@ struct AVRUsartState {
+     qemu_irq txc_irq;
+     /* Data Register Empty */
+     qemu_irq dre_irq;
++
++    /*
++     * Frame timing, enabled when cpu-frequency-hz is set: characters take
++     * (start + data + parity + stop bits) / baud to shift in or out.
++     */
++    uint64_t cpu_freq_hz;
++    QEMUTimer *tx_timer;
++    QEMUTimer *rx_timer;
++    bool tx_shifting;           /* transmit shift register busy */
++    bool tx_buf_full;           /* UDR holds a character waiting to shift */
++    uint8_t tx_buf;
++    bool rx_busy;               /* a character is still arriving */
+ };
+ 
+ #endif /* HW_CHAR_AVR_USART_H */
+diff --git a/include/hw/gpio/avr_gpio.h b/include/hw/gpio/avr_gpio.h
+new file mode 100644
+index 0000000..134837b
+--- /dev/null
++++ b/include/hw/gpio/avr_gpio.h
+@@ -0,0 +1,57 @@
++/*
++ * AVR (ATmega) general purpose I/O port
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_GPIO_AVR_GPIO_H
++#define HW_GPIO_AVR_GPIO_H
++
++#include "hw/core/sysbus.h"
++#include "qom/object.h"
++
++#define TYPE_AVR_GPIO "avr-gpio"
++OBJECT_DECLARE_SIMPLE_TYPE(AVRGpioState, AVR_GPIO)
++
++#define AVR_GPIO_PINS 8
++
++/*
++ * One 8-bit ATmega I/O port: PINx / DDRx / PORTx at offsets 0 / 1 / 2.
++ *
++ * GPIO inputs (unnamed, 0..7):   level driven onto the pin from outside.
++ *                                 Until driven, an input pin floats (reads 0,
++ *                                 or 1 when its pull-up is enabled).
++ * GPIO outputs (unnamed, 0..7):  1 while the MCU actively drives the pin high
++ *                                 (DDR=1, PORT=1).
++ * GPIO outputs "pullup" (0..7):  1 while the internal pull-up is enabled
++ *                                 (DDR=0, PORT=1).
++ * GPIO outputs "oe" (0..7):      1 while the pin is an output (DDR=1).
++ *
++ * The three output sets let a board model distinguish "driven high",
++ * "driven low", "weak pull-up" and "high impedance".
++ */
++struct AVRGpioState {
++    /*< private >*/
++    SysBusDevice parent_obj;
++
++    /*< public >*/
++    MemoryRegion mmio;
++
++    uint8_t ddr;
++    uint8_t port;
++    uint8_t ext_driven;   /* pins whose level is set by an external source */
++    uint8_t ext_level;
++
++    /* last levels sent on the output lines */
++    uint8_t out_level;
++    uint8_t pullup_level;
++    uint8_t oe_level;
++
++    qemu_irq out[AVR_GPIO_PINS];
++    qemu_irq pullup[AVR_GPIO_PINS];
++    qemu_irq oe[AVR_GPIO_PINS];
++
++    char *port_name;
++};
++
++#endif /* HW_GPIO_AVR_GPIO_H */
+diff --git a/include/hw/nvram/avr_eeprom.h b/include/hw/nvram/avr_eeprom.h
+new file mode 100644
+index 0000000..260aaef
+--- /dev/null
++++ b/include/hw/nvram/avr_eeprom.h
+@@ -0,0 +1,50 @@
++/*
++ * AVR (ATmega) data EEPROM
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_NVRAM_AVR_EEPROM_H
++#define HW_NVRAM_AVR_EEPROM_H
++
++#include "hw/core/sysbus.h"
++#include "qemu/timer.h"
++#include "qom/object.h"
++
++#define TYPE_AVR_EEPROM "avr-eeprom"
++OBJECT_DECLARE_SIMPLE_TYPE(AVREepromState, AVR_EEPROM)
++
++struct AVREepromState {
++    /*< private >*/
++    SysBusDevice parent_obj;
++
++    /*< public >*/
++    MemoryRegion mmio;
++    QEMUTimer *timer;
++    qemu_irq irq;               /* EE_READY */
++    BlockBackend *blk;
++
++    /* properties */
++    uint32_t size;
++    uint64_t cpu_freq_hz;
++    uint32_t write_time_us;     /* erase + write; erase or write alone: half */
++
++    uint8_t *mem;
++
++    /* registers */
++    uint8_t eecr;
++    uint8_t eedr;
++    uint16_t eear;
++
++    int64_t mpe_deadline_ns;    /* EEMPE self-clears after 4 CPU cycles */
++
++    /* write in progress */
++    bool busy;
++    uint16_t wr_addr;
++    uint8_t wr_data;
++    uint8_t wr_mode;
++
++    uint64_t writes;            /* statistics: completed byte writes */
++};
++
++#endif /* HW_NVRAM_AVR_EEPROM_H */
+diff --git a/include/hw/timer/avr_timer.h b/include/hw/timer/avr_timer.h
+new file mode 100644
+index 0000000..4fad2c0
+--- /dev/null
++++ b/include/hw/timer/avr_timer.h
+@@ -0,0 +1,93 @@
++/*
++ * AVR (ATmega) 8-bit and 16-bit timer/counter
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_TIMER_AVR_TIMER_H
++#define HW_TIMER_AVR_TIMER_H
++
++#include "hw/core/sysbus.h"
++#include "qemu/notify.h"
++#include "qemu/timer.h"
++#include "qom/object.h"
++
++#define TYPE_AVR_TIMER "avr-timer"
++OBJECT_DECLARE_SIMPLE_TYPE(AVRTimerState, AVR_TIMER)
++
++/* Interrupt sources, in sysbus IRQ / "int-ack" GPIO order */
++enum {
++    AVR_TIMER_IRQ_CAPT,
++    AVR_TIMER_IRQ_COMPA,
++    AVR_TIMER_IRQ_COMPB,
++    AVR_TIMER_IRQ_COMPC,
++    AVR_TIMER_IRQ_OVF,
++    AVR_TIMER_IRQ_COUNT
++};
++
++#define AVR_TIMER_OC_CHANNELS 3
++/* Fixed-point representation of a 100% output compare duty cycle */
++#define AVR_TIMER_DUTY_ONE    (1u << 16)
++
++/*
++ * State of an output compare pin (OCnA/OCnB/OCnC), as seen by the board.
++ * Waveforms are summarised by their duty cycle; this is accurate for loads
++ * that are slow compared to the PWM period (filters, motors, power stages).
++ */
++typedef struct AVRTimerOC {
++    bool connected;      /* COMnx enables the waveform output */
++    uint32_t duty;       /* fraction of time high, 0..AVR_TIMER_DUTY_ONE */
++    uint64_t period_ns;  /* waveform period, 0 if static */
++} AVRTimerOC;
++
++struct AVRTimerState {
++    /*< private >*/
++    SysBusDevice parent_obj;
++
++    /*< public >*/
++    MemoryRegion iomem;
++    MemoryRegion imsk_iomem;
++    MemoryRegion ifr_iomem;
++    QEMUTimer *timer;
++    qemu_irq irq[AVR_TIMER_IRQ_COUNT];
++    NotifierList oc_notifiers;
++
++    /* properties */
++    uint8_t id;
++    uint8_t width;              /* 8 or 16 */
++    uint8_t oc_channels;        /* 2 or 3 */
++    bool timer2_prescaler;      /* use the Timer/Counter2 clock select table */
++    uint64_t cpu_freq_hz;
++
++    bool enabled;               /* false while held in power reduction */
++
++    /* registers */
++    uint8_t cra;
++    uint8_t crb;
++    uint8_t crc;
++    uint16_t cnt;
++    uint16_t icr;
++    uint16_t ocr[AVR_TIMER_OC_CHANNELS];
++    uint8_t temp;               /* 16-bit access temporary register */
++    uint8_t imsk;
++    uint8_t ifr;
++
++    /* counter state: 'cnt' was valid at CPU cycle 'base_cycle' */
++    int64_t base_cycle;
++    bool down;                  /* counting down (dual slope modes) */
++
++    /* next scheduled event */
++    int64_t due_cycle;
++    uint8_t due_flags;
++};
++
++/* Query the current waveform of output compare channel @ch (0 = A). */
++void avr_timer_get_oc(AVRTimerState *s, unsigned ch, AVRTimerOC *oc);
++
++/*
++ * Register @n to be notified (with the timer as data) whenever anything
++ * that affects an output compare waveform changes.
++ */
++void avr_timer_add_oc_notifier(AVRTimerState *s, Notifier *n);
++
++#endif /* HW_TIMER_AVR_TIMER_H */
+diff --git a/include/hw/timer/avr_timer16.h b/include/hw/timer/avr_timer16.h
+deleted file mode 100644
+index 5c9dca1..0000000
+--- a/include/hw/timer/avr_timer16.h
++++ /dev/null
+@@ -1,93 +0,0 @@
+-/*
+- * AVR 16-bit timer
+- *
+- * Copyright (c) 2018 University of Kent
+- * Author: Ed Robbins
+- *
+- * This library is free software; you can redistribute it and/or
+- * modify it under the terms of the GNU Lesser General Public
+- * License as published by the Free Software Foundation; either
+- * version 2.1 of the License, or (at your option) any later version.
+- *
+- * This library is distributed in the hope that it will be useful,
+- * but WITHOUT ANY WARRANTY; without even the implied warranty of
+- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+- * Lesser General Public License for more details.
+- *
+- * You should have received a copy of the GNU Lesser General Public
+- * License along with this library; if not, see
+- * <http://www.gnu.org/licenses/lgpl-2.1.html>
+- */
+-
+-/*
+- * Driver for 16 bit timers on 8 bit AVR devices.
+- * Note:
+- * On ATmega640/V-1280/V-1281/V-2560/V-2561/V timers 1, 3, 4 and 5 are 16 bit
+- */
+-
+-#ifndef HW_TIMER_AVR_TIMER16_H
+-#define HW_TIMER_AVR_TIMER16_H
+-
+-#include "hw/core/sysbus.h"
+-#include "qemu/timer.h"
+-#include "qom/object.h"
+-
+-enum NextInterrupt {
+-    OVERFLOW,
+-    COMPA,
+-    COMPB,
+-    COMPC,
+-    CAPT
+-};
+-
+-#define TYPE_AVR_TIMER16 "avr-timer16"
+-OBJECT_DECLARE_SIMPLE_TYPE(AVRTimer16State, AVR_TIMER16)
+-
+-struct AVRTimer16State {
+-    /* <private> */
+-    SysBusDevice parent_obj;
+-
+-    /* <public> */
+-    MemoryRegion iomem;
+-    MemoryRegion imsk_iomem;
+-    MemoryRegion ifr_iomem;
+-    QEMUTimer *timer;
+-    qemu_irq capt_irq;
+-    qemu_irq compa_irq;
+-    qemu_irq compb_irq;
+-    qemu_irq compc_irq;
+-    qemu_irq ovf_irq;
+-
+-    bool enabled;
+-
+-    /* registers */
+-    uint8_t cra;
+-    uint8_t crb;
+-    uint8_t crc;
+-    uint8_t cntl;
+-    uint8_t cnth;
+-    uint8_t icrl;
+-    uint8_t icrh;
+-    uint8_t ocral;
+-    uint8_t ocrah;
+-    uint8_t ocrbl;
+-    uint8_t ocrbh;
+-    uint8_t ocrcl;
+-    uint8_t ocrch;
+-    /*
+-     * Reads and writes to CNT and ICR utilise a bizarre temporary
+-     * register, which we emulate
+-     */
+-    uint8_t rtmp;
+-    uint8_t imsk;
+-    uint8_t ifr;
+-
+-    uint8_t id;
+-    uint64_t cpu_freq_hz;
+-    uint64_t freq_hz;
+-    uint64_t period_ns;
+-    uint64_t reset_time_ns;
+-    enum NextInterrupt next_interrupt;
+-};
+-
+-#endif /* HW_TIMER_AVR_TIMER16_H */
+diff --git a/include/hw/watchdog/avr_wdt.h b/include/hw/watchdog/avr_wdt.h
+new file mode 100644
+index 0000000..6921b55
+--- /dev/null
++++ b/include/hw/watchdog/avr_wdt.h
+@@ -0,0 +1,43 @@
++/*
++ * AVR (ATmega) watchdog timer and MCU status register
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_WATCHDOG_AVR_WDT_H
++#define HW_WATCHDOG_AVR_WDT_H
++
++#include "hw/core/sysbus.h"
++#include "qemu/timer.h"
++#include "qom/object.h"
++
++#define TYPE_AVR_WDT "avr-wdt"
++OBJECT_DECLARE_SIMPLE_TYPE(AVRWdtState, AVR_WDT)
++
++struct AVRWdtState {
++    /*< private >*/
++    SysBusDevice parent_obj;
++
++    /*< public >*/
++    MemoryRegion wdtcsr_mmio;
++    MemoryRegion mcusr_mmio;
++    QEMUTimer *timer;
++    qemu_irq irq;
++
++    /* properties */
++    uint64_t cpu_freq_hz;
++    uint32_t osc_hz;            /* watchdog oscillator, nominally 128 kHz */
++    bool wdton;                 /* WDTON fuse programmed */
++
++    uint8_t wdtcsr;
++    uint8_t mcusr;
++    int64_t wdce_deadline_ns;   /* WDCE timed sequence window */
++    int64_t expire_ns;          /* virtual time of the next time-out */
++
++    bool powered_on;            /* first reset after creation done */
++    bool wdt_reset_pending;     /* next reset was caused by the watchdog */
++    uint32_t reset_count;       /* watchdog resets since QEMU started */
++    uint32_t irq_count;         /* watchdog interrupts since QEMU started */
++};
++
++#endif /* HW_WATCHDOG_AVR_WDT_H */
+diff --git a/target/avr/cpu.c b/target/avr/cpu.c
+index 3591219..381e5a7 100644
+--- a/target/avr/cpu.c
++++ b/target/avr/cpu.c
+@@ -112,6 +112,7 @@ static void avr_cpu_reset_hold(Object *obj, ResetType type)
+     env->sp = cpu->init_sp;
+ 
+     env->skip = 0;
++    env->intsrc = 0;
+ 
+     memset(env->r, 0, sizeof(env->r));
+ }
+@@ -180,6 +181,11 @@ static void avr_cpu_initfn(Object *obj)
+     /* Set the number of interrupts supported by the CPU. */
+     qdev_init_gpio_in(DEVICE(cpu), avr_cpu_set_int,
+                       sizeof(cpu->env.intsrc) * 8);
++
++    QEMU_BUILD_BUG_ON(ARRAY_SIZE(cpu->int_ack) != sizeof(cpu->env.intsrc) * 8);
++    qdev_init_gpio_out_named(DEVICE(cpu), cpu->int_ack, "int-ack",
++                             ARRAY_SIZE(cpu->int_ack));
++    qdev_init_gpio_out_named(DEVICE(cpu), &cpu->wdr_irq, "wdr", 1);
+ }
+ 
+ static const Property avr_cpu_properties[] = {
+diff --git a/target/avr/cpu.h b/target/avr/cpu.h
+index a818db7..1d566c6 100644
+--- a/target/avr/cpu.h
++++ b/target/avr/cpu.h
+@@ -157,6 +157,18 @@ struct ArchCPU {
+ 
+     /* Initial value of stack pointer */
+     uint32_t init_sp;
++
++    /*
++     * Pulsed when the WDR instruction executes ("wdr" GPIO output),
++     * to be wired to the watchdog timer peripheral.
++     */
++    qemu_irq wdr_irq;
++    /*
++     * Pulsed when the CPU vectors to interrupt N ("int-ack" GPIO output N).
++     * Most AVR peripherals clear their interrupt flag in hardware when the
++     * corresponding vector is executed; this line lets them model that.
++     */
++    qemu_irq int_ack[64];
+ };
+ 
+ /**
+diff --git a/target/avr/helper.c b/target/avr/helper.c
+index f452c9d..4f9c741 100644
+--- a/target/avr/helper.c
++++ b/target/avr/helper.c
+@@ -21,6 +21,8 @@
+ #include "qemu/osdep.h"
+ #include "qemu/log.h"
+ #include "qemu/error-report.h"
++#include "qemu/main-loop.h"
++#include "hw/core/irq.h"
+ #include "cpu.h"
+ #include "accel/tcg/cpu-ops.h"
+ #include "accel/tcg/cpu-loop.h"
+@@ -59,10 +61,16 @@ bool avr_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
+             cs->exception_index = EXCP_INT(index);
+             avr_cpu_do_interrupt(cs);
+ 
+-            env->intsrc &= env->intsrc - 1; /* clear the interrupt */
++            env->intsrc &= ~(1ull << index); /* clear the interrupt */
+             if (!env->intsrc) {
+                 cpu_reset_interrupt(cs, CPU_INTERRUPT_HARD);
+             }
++            /*
++             * Tell the peripheral that its vector was taken, so it can clear
++             * its interrupt flag (and re-raise the line if still pending).
++             * This must happen after intsrc was updated above.
++             */
++            qemu_irq_pulse(env_archcpu(env)->int_ack[index]);
+             return true;
+         }
+     }
+@@ -194,7 +202,9 @@ void helper_break(CPUAVRState *env)
+ 
+ void helper_wdr(CPUAVRState *env)
+ {
+-    qemu_log_mask(LOG_UNIMP, "WDG reset (not implemented)\n");
++    /* TCG helpers run without the BQL; device models expect it held. */
++    BQL_LOCK_GUARD();
++    qemu_irq_pulse(env_archcpu(env)->wdr_irq);
+ }
+ 
+ /*
+diff --git a/target/avr/translate.c b/target/avr/translate.c
+index 3c57606..e83ad1b 100644
+--- a/target/avr/translate.c
++++ b/target/avr/translate.c
+@@ -2592,6 +2592,8 @@ static bool trans_SLEEP(DisasContext *ctx, arg_SLEEP *a)
+  */
+ static bool trans_WDR(DisasContext *ctx, arg_WDR *a)
+ {
++    /* The watchdog peripheral reads the virtual clock: an I/O operation */
++    translator_io_start(&ctx->base);
+     gen_helper_wdr(tcg_env);
+ 
+     return true;
