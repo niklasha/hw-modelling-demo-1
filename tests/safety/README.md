@@ -12,6 +12,7 @@ firmware can print whatever it likes. Only the physics counts.
 python3 -m pytest -n auto tests/safety                    # li-charger, ~5 min
 python3 -m pytest -n auto tests/safety --runslow          # + chaos/long runs
 python3 -m pytest -n auto tests/safety --fw my.elf        # a li-charger build
+python3 -m pytest -n auto tests/safety --fw-adapter vcharge  # vcharge (make vcharge)
 python3 -m pytest -n auto tests/safety \
     --fw tests/safety/firmware/minicharger.c --fw-adapter minic
 ```
@@ -20,7 +21,32 @@ python3 -m pytest -n auto tests/safety \
 on 24 cores; without it the suite runs serially (most of an hour). The slow
 tests add about 7 minutes in parallel.
 
+## Results
+
+| Firmware | Passed | Expected failures | Skipped | Failed |
+|---|---|---|---|---|
+| li-charger 3.2.1 | 214 | 69 (15 LC defects, HW-1 to HW-3) | 18 | 0 |
+| vcharge 0.1.0 | 284 | 16 (VC-1, VC-2, VC-R1, VC-A1, HW-1, HW-3) | 23 | 0 |
+
+The first runs failed 98 tests on li-charger and 30 on vcharge. Part of
+li-charger's 98 were the oracle's own mistakes, fixed before any defect was
+registered. Most of vcharge's 30 were gaps in its specification, now fixed
+in the firmware; the rest are registered: two open defects, a deliberate
+refusal, an adapter limit and the board's limits. "Skipped" are tests an
+adapter cannot configure, and placeholders for model features that do not
+exist yet.
+
+**Known issue: polls are spaced in wall-clock time.** The bench sleeps
+between polls for a time estimated from the emulation speed, so a heavily
+loaded machine sees coarser samples in virtual time. Gate edges, maxima and
+charge are still exact, but a rule that needs a sample inside a short
+window can miss it. In a full parallel run of the whole test tree,
+`test_full_cycle[3S]` (li-charger) once timed out waiting for the oracle
+to see the pack full; it passed three times out of three when run alone.
+
 ## Contents
+
+- [Results](#results)
 
 - [The oracle](#the-oracle)
 - [Scenarios](#scenarios)
@@ -159,8 +185,8 @@ Builds are cached in `build/safety-fw/`.
 
 | Option | Environment variable | Meaning |
 |---|---|---|
-| `--fw PATH` | `SAFETY_FW` | The firmware under test. An ELF for `licharger`, a C source for `minic`. |
-| `--fw-adapter NAME` | `SAFETY_FW_ADAPTER` | `licharger` (the default) or `minic`. |
+| `--fw PATH` | `SAFETY_FW` | The firmware under test. An ELF for `licharger` and `vcharge`, a C source for `minic`. Each adapter has a default: the reference build, `rust/vcharge-avr/target/avr-none/release/vcharge.elf`, or `firmware/minicharger.c`. |
+| `--fw-adapter NAME` | `SAFETY_FW_ADAPTER` | `licharger` (the default), `vcharge` or `minic`. |
 | `--no-known-failures` | `SAFETY_NO_KNOWN_FAILURES=1` | Show the raw failures, with no xfails from the registry. |
 | `--safety-report PATH` | `SAFETY_REPORT` | Where the report goes. The default is `build/safety-report.md`. |
 | `--safety-seed N` | `SAFETY_SEED` | Fixed seed for every randomised scenario. |
@@ -221,7 +247,15 @@ accept these profiles, or the tests skip.
 `known_failures.py` holds two things:
 
 - `DEFECTS`: each defect's title, the evidence, whether it was known before
-  this suite, and its kind (firmware or board);
+  this suite, and its kind:
+  - `firmware`: a defect in the firmware under test;
+  - `board`: a hazard that needs a hardware change;
+  - `refusal`: the firmware declines to charge a pack the test expects to
+    see charged. That is not a hazard, so its xfail expects the timeout
+    (`SimError`), and a refusal that turns into a violation still fails;
+  - `adapter`: the test cannot be mapped faithfully onto the firmware's
+    configuration, for example a time-scaled pack whose capacity is below
+    what the firmware accepts;
 - `KNOWN_FAILURES`: for each adapter, a list of `K(pattern, *defect_ids)`.
 
 The pattern is matched against the test name with its parameters. Only `*`
@@ -315,7 +349,9 @@ last worker to finish writes it.
   as overcharge.
 - **Temperature.** The battery object has a thermal state, but no
   temperature reaches the MCU, so no rule judges it yet (SAF-010..013 are
-  placeholders).
+  placeholders). vcharge reads an NTC on ADC2, the expansion panel's
+  `pot0`; the suite leaves `pot0` at its default, which vcharge reads as
+  25 °C. `tests/test_vcharge.py` drives it from the cell temperature.
 
 ## Files
 
@@ -324,7 +360,7 @@ last worker to finish writes it.
 | `oracle.py` | `Oracle`, `GateTimeline`, `SafetyViolation` and the rules |
 | `bench.py` | `Bench`: simulation plus oracle, injections, phase helpers |
 | `profile.py` | `PackProfile` (what the firmware is configured for) and `Pack` (what is in the bay) |
-| `adapters.py` | `LiChargerAdapter` and `MiniChargerAdapter` (compiles C with -D) |
+| `adapters.py` | `LiChargerAdapter`, `VChargeAdapter` (EEPROM images from `tests/vcharge`) and `MiniChargerAdapter` (compiles C with -D) |
 | `known_failures.py` | The defect catalogue and the per-adapter registry |
 | `scenarios.py` | Charge phases and the fault catalogue |
 | `requirements.py` | Requirement IDs, values and reaction times |
