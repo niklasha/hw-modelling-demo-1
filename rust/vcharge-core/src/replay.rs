@@ -149,7 +149,7 @@ wire_struct!(Config {
 
 wire_struct!(Meas { v_mv, i_ma, t_dc, ntc_ok, adc_ok, gate_high });
 
-wire_struct!(Raw { v1_sum, v2_sum, ntc, bandgap, gnd, gate_high });
+wire_struct!(Raw { v1_sum, v2_sum, zero_sum, ntc, bandgap, gnd, gate_high });
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()

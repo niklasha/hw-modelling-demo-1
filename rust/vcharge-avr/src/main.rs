@@ -180,7 +180,7 @@ fn main() -> ! {
     }
     io.out.nl();
 
-    let mut raw = Raw { v1_sum: 0, v2_sum: 0, ntc: 0, bandgap: 0, gnd: 0, gate_high: false };
+    let mut raw = Raw { v1_sum: 0, v2_sum: 0, zero_sum: 0, ntc: 0, bandgap: 0, gnd: 0, gate_high: false };
     hal.sample_slow(&mut raw, &mut io);
     let mut cycle: u32 = 0;
 

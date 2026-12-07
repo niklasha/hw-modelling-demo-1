@@ -63,8 +63,8 @@ The model is also meant as a development target for new firmware. Every pin, reg
 | pytest harness and li-charger regression suite: 44 passed, 1 skipped, 3 expected failures | Done |
 | Firmware-agnostic safety integration suite with a physics-only oracle | Done; adapters for li-charger, vcharge and a minimal C charger |
 | Requirements specification for charger firmware | Written, as a separate document |
-| vcharge, a replacement firmware in `no_std` Rust | Runs on the model; VC-1 and VC-2 fixed. Open: the probe's zero offset on real hardware (VC-3) |
-| Formal specification as code: Verus for the safety kernel, Z3 for the measurement chain | Done: Verus 146 verified, 0 errors; Z3 and exhaustive checks pass |
+| vcharge, a replacement firmware in `no_std` Rust | Runs on the model; VC-1, VC-2 and VC-3 fixed |
+| Formal specification as code: Verus for the safety kernel, Z3 for the measurement chain | Done: Verus 148 verified, 0 errors; Z3 and exhaustive checks pass |
 
 ## Quick start
 
@@ -137,7 +137,7 @@ There is no inductor or linear regulator. During each PWM on-time the adapter's 
 
 - **GPIO:** PIN, DDR and PORT, with pull-up and output-enable signals wired to the board.
 - **Timers 0, 1 and 2:** 8 and 16 bit, all waveform modes. Output compare feeds a PWM duty cycle to the board.
-- **ADC:** 10 bit, with reference selection, ADLAR and conversion timing. It also covers the bandgap and GND channels, and can add optional noise (`avr-adc.noise-lsb`).
+- **ADC:** 10 bit, with reference selection, ADLAR and conversion timing. It also covers the bandgap and GND channels, and can add optional noise (`avr-adc.noise-lsb`) and an offset error, input-referred (`avr-adc.offset-uv`; `adc_offset_uv=` in the harness).
 - **EEPROM:** a timed write sequence, persisted to a raw image:
   `-drive if=none,id=e,format=raw,file=eeprom.bin -global avr-eeprom.drive=e`.
 - **Watchdog:** interrupt and reset modes and MCUSR. Resets are counted in `/machine/mcu/wdt` `reset-count`.
@@ -368,11 +368,11 @@ vcharge is a second firmware for the li-charger board. It is written in `no_std`
 | `rust/vcharge-core` | Every decision the firmware makes: configuration validation, measurement conversion, the safety kernel, the CC/CV regulator, LED patterns, EEPROM records. `#![no_std]`, `#![forbid(unsafe_code)]`, no allocation. It builds for the host (tests and proofs) and for AVR. |
 | `rust/vcharge-avr` | The hardware shell: registers, ADC sampling, Timer1 PWM, the USART command line, EEPROM writes and the watchdog, around a 10 ms control loop. |
 
-The image takes 30,274 bytes of flash: 30,140 bytes of code and 134 bytes of constant tables. The startup code copies the tables to RAM, as AVR programs do for data they read with ordinary loads. With one byte of state, that makes 135 bytes of static RAM; all other state lives on the stack. A 2 KB bootloader leaves 30,720 bytes for the firmware, so about 450 bytes are free.
+The image takes 30,438 bytes of flash: 30,304 bytes of code and 134 bytes of constant tables. The startup code copies the tables to RAM, as AVR programs do for data they read with ordinary loads. With one byte of state, that makes 135 bytes of static RAM; all other state lives on the stack. A 2 KB bootloader leaves 30,720 bytes for the firmware, so about 280 bytes are free.
 
 Two protections go beyond the monitors:
 
-- **Current-sense probe (FLT-005, SAF-016; VC-1).** While charging, the kernel switches the gate off for one 10 ms cycle every 410 ms. The current must then read below 5 mA, and two failed probes in a row latch `sense-chain`. This catches a frozen current input (R5 open) within 830 ms, and costs 2.4 % of the CC charge rate.
+- **Current-sense probe (FLT-005, SAF-016; VC-1).** While charging, the kernel switches the gate off for one 10 ms cycle every 410 ms. The current must then read below 5 mA, and two failed probes in a row latch `sense-chain`. This catches a frozen current input (R5 open) within 830 ms, and costs 2.4 % of the CC charge rate. The current channel is corrected for the ADC's offset error first (VC-3): each cycle the shell also reads the ADC's internal GND channel against the same 1.1 V reference, and `convert` subtracts it. Otherwise an offset of 2.3 counts or more would read as 5 mA with no current flowing, fail every probe and latch `sense-chain` on a healthy board. The same offset would also hide an open power path from the no-current monitor. The GND channel is inside the MCU, so a frozen input or a real leak still shows.
 - **Session budget across power loss (FLT-010; VC-2).** The session's time and charge go to a ring of 32 EEPROM records with CRCs, every minute or every 1 % of the 1.3 × C_nom budget. After a power loss the session resumes from the newest valid record, plus one save step and the writer's lag. A power loss can therefore only use up budget, never return it.
 
 vcharge reads a 10 k NTC on ADC2, which is the expansion panel's `pot0` input. The board model does not drive ADC2 from the cell temperature yet, so the tests set `pot0` from the battery's temperature every 100 ms.
@@ -400,13 +400,13 @@ Two claims lie outside the Rust types, and `formal/` checks them separately:
 
 | Claim | Evidence | State |
 |---|---|---|
-| The kernel, validation, conversion, regulator and LEDs meet `spec.rs` | Verus 0.2026.11.29 (`make verify`) | 146 verified, 0 errors, in about 3 s. No `assume`, `admit` or `external_body` in the crate. `store` and `params` are outside the proofs and covered by tests. |
+| The kernel, validation, conversion, regulator and LEDs meet `spec.rs` | Verus 0.2026.11.29 (`make verify`) | 148 verified, 0 errors, in about 3 s. No `assume`, `admit` or `external_body` in the crate. `store` and `params` are outside the proofs and covered by tests. |
 | Measurement-chain margins | `formal/z3/measurement_chain.py` | Proved (Z3) |
 | NTC table | `formal/ntc_table.py` | Proved, by exhaustion |
 | The AVR machine code computes what the Rust source computes | Replay (`tests/test_vcharge_replay.py`). A QEMU plugin, `tools/qemu-plugins/kcapture.c`, records the bytes into and out of every `kconvert` and `kstep` call, and the host build of the same functions must reproduce them, kernel state included. | 12 scenarios, 18,294 control cycles, 0 mismatches. This is testing: it covers every phase and fault path the board model reaches, not every input. |
 | No known miscompilation pattern in the image | `tools/avr_codegen_check.py` | 0 findings |
-| Closed-loop behaviour | 40 host tests, 27 of them against a simulated pack | Pass |
-| Behaviour on the emulated board | `tests/test_vcharge.py`, 27 tests | Pass. `test_internal_short_stops_charging` sits at its 46 °C limit and has failed under parallel load; it passes alone. |
+| Closed-loop behaviour | 43 host tests, 30 of them against a simulated pack | Pass |
+| Behaviour on the emulated board | `tests/test_vcharge.py`, 29 tests | Pass. `test_internal_short_stops_charging` sits at its 46 °C limit and has failed under parallel load; it passes alone. |
 | Firmware-agnostic safety on the emulated board | The safety suite with `--fw-adapter vcharge` | 286 passed, 14 registered expected failures, 23 not applicable |
 
 ### What the proofs found when they first ran
@@ -437,8 +437,8 @@ A proof shows that code meets its specification, on the semantics the prover ass
 
 | ID | Gap |
 |---|---|
-| VC-3 | The probe requires the current to read below 5 mA with the gate off: about 2.3 ADC counts at the 1.1 V reference. The model's ADC has no zero offset, but a real ATmega's ADC has an offset error of a few counts. If the offset reaches 5 mA, every probe fails and the charger latches `sense-chain`, a hardware fault that only a service clear removes. Raising the threshold would reopen part of VC-1, because 5 mA is also where the no-current monitor stops. The planned fix is to measure the zero-current reading with the gate off and subtract it. A FET leak of 5 to 20 mA is likewise reported as `sense-chain` rather than as a leak. |
 | VC-4 | In CV at a duty below 16/1024, a current reading frozen below 5 mA passes the probe and does not arm the no-current monitor. The gate stays on until termination falsely triggers, about 5 s later. |
+| VC-5 | A FET leak of 5 to 20 mA fails the probe, so it is reported as `sense-chain` rather than as a leak. Both are hardware faults that stop charging; only the name differs. |
 | VC-R1 | vcharge refuses an N-cell pack below (N−1) × V_lim, where the cell count would be ambiguous. That is safe, but the safety suite expected those packs to be charged. |
 | VC-A1 | The adapter cannot map the suite's time-scaled test packs faithfully: vcharge's C_nom is the small pack's 1 C, not its capacity. This affects the leaky-cell and power-loss charge-limit tests. |
 
@@ -472,7 +472,7 @@ Requirements:
 make vcharge                                        # rust/vcharge-avr/target/avr-none/release/vcharge.elf
 (cd rust/vcharge-core && cargo test --release)      # host tests
 make formal                                         # Z3 and exhaustive checks
-make verify VERUS=/path/to/verus                    # the Verus proofs: 146 verified, 0 errors
+make verify VERUS=/path/to/verus                    # the Verus proofs: 148 verified, 0 errors
 python3 -m pytest tests/test_vcharge.py tests/test_vcharge_replay.py
 python3 -m pytest -n auto tests/safety --fw-adapter vcharge
 ```
@@ -517,7 +517,6 @@ These features are modelled but not yet exercised by any test: ADC interrupt and
 ## Roadmap
 
 - **Extend the proofs** to `store` (EEPROM records, CRC) and `params` (the command line's parser), which are tested but not verified.
-- **vcharge VC-3:** measure the current channel's zero offset with the gate off, and subtract it before the probe and the no-current monitor compare against 5 mA.
 - **Board model:** drive ADC2 from the cell temperature through an NTC, so that tests no longer set `pot0` themselves.
 - **Toolchain:** report the R0-SREG miscompilation and the `__mulosi4` overflow to LLVM and compiler_builtins.
 

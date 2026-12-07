@@ -141,14 +141,19 @@ impl Hal {
     }
 
     /// The voltage and current channels, 16 conversions each, against the
-    /// internal 1.1 V reference.  The first conversion after a reference
-    /// change is discarded.
+    /// internal 1.1 V reference, and the GND channel against the same
+    /// reference: the ADC's offset error, which the current channel must
+    /// not read as current (VC-3).  Four GND conversions, scaled to a sum
+    /// of 16, cost 0.4 ms.  The first conversion after a reference change
+    /// is discarded.
     pub fn sample_fast(&self, raw: &mut Raw, idle: &mut impl Idle) {
         self.dp.ADC.admux.write(|w| w.refs().internal().mux().adc0());
         self.convert(idle);
         raw.v1_sum = self.sum(SAMPLES, idle);
         self.dp.ADC.admux.write(|w| w.refs().internal().mux().adc1());
         raw.v2_sum = self.sum(SAMPLES, idle);
+        self.dp.ADC.admux.write(|w| w.refs().internal().mux().adc_gnd());
+        raw.zero_sum = self.sum(SAMPLES / 4, idle).saturating_mul(4);
         raw.gate_high = self.gate_pin();
     }
 

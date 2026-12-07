@@ -54,7 +54,7 @@ def firmware_elf() -> Path:
 class LiChargerSim:
     def __init__(self, workdir: Path, *, eeprom: bytes | None = None,
                  board: dict | None = None, adc_noise_lsb: int = 1,
-                 icount_shift: int = 6, firmware: Path | None = None,
+                 adc_offset_uv: int = 0, icount_shift: int = 6, firmware: Path | None = None,
                  qemu: Path | None = None, extra_args: list[str] = ()):
         self.workdir = Path(workdir)
         self.workdir.mkdir(parents=True, exist_ok=True)
@@ -64,6 +64,8 @@ class LiChargerSim:
         assert self.eeprom_path.stat().st_size == EEPROM_SIZE
         self.board_config = dict(board or {})
         self.adc_noise_lsb = adc_noise_lsb
+        # The ADC's offset error, input-referred (avr_adc.c "offset-uv")
+        self.adc_offset_uv = adc_offset_uv
         self.icount_shift = icount_shift
         self.firmware = Path(firmware or firmware_elf())
         self.qemu = Path(qemu or qemu_binary())
@@ -101,6 +103,7 @@ class LiChargerSim:
             "-drive", f"if=none,id=eeprom,format=raw,file={self.eeprom_path}",
             "-global", "avr-eeprom.drive=eeprom",
             "-global", f"avr-adc.noise-lsb={self.adc_noise_lsb}",
+            "-global", f"avr-adc.offset-uv={self.adc_offset_uv}",
             "-icount", f"shift={self.icount_shift},sleep=off",
             # Fail on guest errors, on registers without a model (the
             # whole I/O space is backed by an "unimplemented device") and

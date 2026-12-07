@@ -31,7 +31,7 @@ Mock hardware for regression testing the li-charger firmware
 
 ---
  hw/adc/Kconfig                    |    3 +
- hw/adc/avr_adc.c                  |  493 ++++++++++++++
+ hw/adc/avr_adc.c                  |  498 ++++++++++++++
  hw/adc/meson.build                |    1 +
  hw/adc/trace-events               |    5 +
  hw/avr/Kconfig                    |   14 +-
@@ -64,7 +64,7 @@ Mock hardware for regression testing the li-charger firmware
  hw/watchdog/avr_wdt.c             |  340 ++++++++++
  hw/watchdog/meson.build           |    1 +
  hw/watchdog/trace-events          |    6 +
- include/hw/adc/avr_adc.h          |   70 ++
+ include/hw/adc/avr_adc.h          |   71 ++
  include/hw/char/avr_usart.h       |   15 +
  include/hw/gpio/avr_gpio.h        |   57 ++
  include/hw/misc/li_ion_battery.h  |  280 ++++++++
@@ -78,7 +78,7 @@ Mock hardware for regression testing the li-charger firmware
  target/avr/cpu.h                  |   12 +
  target/avr/helper.c               |   14 +-
  target/avr/translate.c            |    2 +
- 48 files changed, 6641 insertions(+), 772 deletions(-)
+ 48 files changed, 6647 insertions(+), 772 deletions(-)
 
 diff --git a/hw/adc/Kconfig b/hw/adc/Kconfig
 index 25d2229..9803482 100644
@@ -92,10 +92,10 @@ index 25d2229..9803482 100644
 +    bool
 diff --git a/hw/adc/avr_adc.c b/hw/adc/avr_adc.c
 new file mode 100644
-index 0000000..926202b
+index 0000000..3038a74
 --- /dev/null
 +++ b/hw/adc/avr_adc.c
-@@ -0,0 +1,493 @@
+@@ -0,0 +1,498 @@
 +/*
 + * AVR (ATmega) 10-bit successive approximation ADC
 + *
@@ -116,6 +116,9 @@ index 0000000..926202b
 + *  - analog inputs supplied by a board callback (avr_adc_set_input_source())
 + *    or, without one, by the "input-uv[N]" properties (qom-set friendly)
 + *  - optional deterministic uniform noise on the results ("noise-lsb")
++ *  - an optional offset error ("offset-uv"), input-referred: added to every
++ *    channel's voltage, the GND and bandgap channels included, before the
++ *    conversion, so its size in counts depends on the reference
 + *
 + * Differential channels with gain and auto trigger sources other than free
 + * running are not modelled.
@@ -237,13 +240,14 @@ index 0000000..926202b
 +    unsigned channel = s->conv_admux & ADMUX_MUX;
 +    uint32_t vin = avr_adc_input_uv(s, channel);
 +    uint32_t vref = avr_adc_reference_uv(s, s->conv_admux);
++    int64_t veff = (int64_t)vin + s->offset_uv;
 +    int64_t result;
 +
 +    if (!vref) {
-+        result = vin ? ADC_MAX : 0;
++        result = veff > 0 ? ADC_MAX : 0;
 +    } else {
 +        /* ADC = Vin * 1024 / Vref, clamped to the 10-bit range */
-+        result = ((uint64_t)vin * 1024) / vref;
++        result = veff * 1024 / (int64_t)vref;
 +    }
 +    if (s->noise_lsb) {
 +        uint32_t span = 2 * s->noise_lsb + 1;
@@ -545,6 +549,7 @@ index 0000000..926202b
 +    DEFINE_PROP_UINT32("vbg-uv", AVRAdcState, vbg_uv, 1100000),
 +    DEFINE_PROP_UINT32("noise-lsb", AVRAdcState, noise_lsb, 0),
 +    DEFINE_PROP_UINT32("noise-seed", AVRAdcState, noise_seed, 1),
++    DEFINE_PROP_INT32("offset-uv", AVRAdcState, offset_uv, 0),
 +};
 +
 +static void avr_adc_get_input(Object *obj, Visitor *v, const char *name,
@@ -6997,10 +7002,10 @@ index b388f7b..78111d4 100644
 +avr_wdt_timeout_reset(void) "time-out: system reset"
 diff --git a/include/hw/adc/avr_adc.h b/include/hw/adc/avr_adc.h
 new file mode 100644
-index 0000000..2a115cd
+index 0000000..69e1f31
 --- /dev/null
 +++ b/include/hw/adc/avr_adc.h
-@@ -0,0 +1,70 @@
+@@ -0,0 +1,71 @@
 +/*
 + * AVR (ATmega) 10-bit successive approximation ADC
 + *
@@ -7044,6 +7049,7 @@ index 0000000..2a115cd
 +    uint32_t vbg_uv;            /* internal bandgap reference */
 +    uint32_t noise_lsb;         /* peak uniform noise added to results */
 +    uint32_t noise_seed;
++    int32_t offset_uv;          /* offset error, input-referred */
 +    uint32_t input_uv[AVR_ADC_CHANNELS]; /* used without an input source */
 +
 +    bool enabled;               /* false while held in power reduction */

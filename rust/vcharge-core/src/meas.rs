@@ -22,6 +22,9 @@ pub const V_SAT_MV: u16 = 60_000;
 pub const I_SAT_MA: u16 = 60_000;
 /// GND channel (ADC15) must read at most this
 pub const GND_MAX: u16 = 3;
+/// The ADC's offset, read as `zero_sum` (GND against the 1.1 V reference,
+/// summed like `v2_sum`), must be at most 8 counts (8.6 mV) per sample
+pub const ZERO_SUM_MAX: u16 = 16 * 8;
 /// Bandgap (ADC14, 1.1 V +- 10 %) against AVcc (4.5 .. 5.5 V)
 pub const BANDGAP_MIN: u16 = 180;
 pub const BANDGAP_MAX: u16 = 280;
@@ -41,6 +44,9 @@ pub struct Raw {
     pub v1_sum: u16,
     /// Sum of SAMPLES conversions of ADC1 (shunt), internal 1.1 V ref
     pub v2_sum: u16,
+    /// ADC15 (GND) against the internal 1.1 V ref, scaled to a sum of
+    /// SAMPLES conversions: the ADC's offset error in `v2_sum`'s units
+    pub zero_sum: u16,
     /// ADC2, NTC divider, AVcc reference (ratiometric)
     pub ntc: u16,
     /// ADC14 (bandgap) with the AVcc reference
@@ -117,17 +123,30 @@ pub open(crate) spec fn spec_v_mv(r: Raw, c: Config) -> int {
     }
 }
 
+/// The shunt channel less the ADC's offset (VC-3).  The current must read
+/// zero when none flows: the probe and the no-current monitor compare it
+/// with 5 mA, a few counts.  The voltage channel needs no such correction:
+/// it is calibrated at its operating point (CFG-009), where the offset
+/// becomes part of the gain.
+pub open(crate) spec fn spec_i_sum(r: Raw) -> int {
+    if r.zero_sum < r.v2_sum { r.v2_sum - r.zero_sum } else { 0 }
+}
+
+pub open(crate) spec fn spec_i_uv(r: Raw, c: Config) -> int {
+    spec_i_sum(r) * c.v2_gain_uv as int / SAMPLES as int
+}
+
 /// Charge current as the kernel sees it
 pub open(crate) spec fn spec_i_ma(r: Raw, c: Config) -> int {
     if r.v2_sum >= SUM_SAT {
         I_SAT_MA as int
     } else {
-        spec_v2_uv(r, c) / c.shunt_mohm as int
+        spec_i_uv(r, c) / c.shunt_mohm as int
     }
 }
 
 pub open(crate) spec fn spec_adc_ok(r: Raw) -> bool {
-    r.gnd <= GND_MAX && BANDGAP_MIN <= r.bandgap <= BANDGAP_MAX
+    r.gnd <= GND_MAX && BANDGAP_MIN <= r.bandgap <= BANDGAP_MAX && r.zero_sum <= ZERO_SUM_MAX
 }
 
 pub open(crate) spec fn spec_ntc_ok(r: Raw) -> bool {
@@ -200,6 +219,18 @@ pub fn convert(r: &Raw, cfg: &ValidConfig) -> (m: Meas)
     let c = cfg.get();
     let v1_uv = mul_u16(r.v1_sum, c.v1_gain_uv, 21_430) / (SAMPLES as u32);
     let v2_uv = mul_u16(r.v2_sum, c.v2_gain_uv, 1_128) / (SAMPLES as u32);
+    let i_sum: u16 = if r.zero_sum < r.v2_sum { r.v2_sum - r.zero_sum } else { 0 };
+    let i_uv = mul_u16(i_sum, c.v2_gain_uv, 1_128) / (SAMPLES as u32);
+    proof {
+        // The offset-corrected current never exceeds the uncorrected one
+        assert(i_sum as int * c.v2_gain_uv as int <= r.v2_sum as int * c.v2_gain_uv as int)
+            by (nonlinear_arith)
+            requires i_sum <= r.v2_sum;
+        lemma_div_is_ordered(i_sum as int * c.v2_gain_uv as int,
+                             r.v2_sum as int * c.v2_gain_uv as int, 16int);
+        assert(i_uv <= v2_uv);
+        assert(i_uv as int == spec_i_uv(*r, *c));
+    }
     proof {
         assert(r.v1_sum as int * c.v1_gain_uv as int <= 65_535 * 21_430) by (nonlinear_arith)
             requires c.v1_gain_uv <= 21_430;
@@ -229,8 +260,9 @@ pub fn convert(r: &Raw, cfg: &ValidConfig) -> (m: Meas)
         }
         if r.v2_sum < SUM_SAT {
             assert(v2_uv <= 1_150_560);
-            lemma_div_is_ordered_by_denominator(v2_uv as int, 450, c.shunt_mohm as int);
-            assert(v2_uv as int / c.shunt_mohm as int <= 2_557);
+            assert(i_uv <= 1_150_560);
+            lemma_div_is_ordered_by_denominator(i_uv as int, 450, c.shunt_mohm as int);
+            assert(i_uv as int / c.shunt_mohm as int <= 2_557);
         }
     }
     let v_mv: u16 = if r.v1_sum >= SUM_SAT {
@@ -243,11 +275,12 @@ pub fn convert(r: &Raw, cfg: &ValidConfig) -> (m: Meas)
     let i_ma: u16 = if r.v2_sum >= SUM_SAT {
         I_SAT_MA
     } else {
-        (v2_uv / (c.shunt_mohm as u32)) as u16
+        (i_uv / (c.shunt_mohm as u32)) as u16
     };
     let ntc_ok = NTC_MIN_OK <= r.ntc && r.ntc <= NTC_MAX_OK;
     let t_dc = if ntc_ok { ntc_to_dc(r.ntc) } else { 250 };
-    let adc_ok = r.gnd <= GND_MAX && BANDGAP_MIN <= r.bandgap && r.bandgap <= BANDGAP_MAX;
+    let adc_ok = r.gnd <= GND_MAX && BANDGAP_MIN <= r.bandgap && r.bandgap <= BANDGAP_MAX
+        && r.zero_sum <= ZERO_SUM_MAX;
     Meas { v_mv, i_ma, t_dc, ntc_ok, adc_ok, gate_high: r.gate_high }
 }
 

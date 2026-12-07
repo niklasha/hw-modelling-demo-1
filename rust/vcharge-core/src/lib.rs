@@ -17,7 +17,7 @@
 //! | `params` | named parameters for the command line | tests |
 //!
 //! "Verus proof": checked with Verus 0.2026.11.29 (`make verify` in the
-//! repository root; 146 verified, 0 errors, no `assume` or
+//! repository root; 148 verified, 0 errors, no `assume` or
 //! `external_body`).  Every module is also exercised by the host tests
 //! (`sim_tests`) and, compiled for AVR, by the QEMU tests and the replay
 //! (`replay`).

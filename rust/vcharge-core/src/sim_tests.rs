@@ -31,6 +31,10 @@ struct Plant {
     a1_hold: Option<u16>,
     /// Power path open (fuse, pack protection): no current, pack present
     path_open: bool,
+    /// The ADC's offset error in counts at the 1.1 V reference: added to
+    /// the shunt channel and read by the GND channel (VC-3).  The voltage
+    /// channel is taken as calibrated at its operating point.
+    adc_zero: u16,
 }
 
 impl Plant {
@@ -67,7 +71,8 @@ impl Plant {
         let r_ntc = 10e3 * (3435.0 * (1.0 / t - 1.0 / 298.15)).exp();
         Raw {
             v1_sum: to_sum(v1, 20_410e-6),
-            v2_sum: self.a1_hold.unwrap_or(to_sum(v_shunt, 1_074e-6)),
+            v2_sum: self.a1_hold.unwrap_or(to_sum(v_shunt, 1_074e-6)) + 16 * self.adc_zero,
+            zero_sum: 16 * self.adc_zero,
             ntc: (1024.0 * r_ntc / (r_ntc + 10e3)) as u16,
             bandgap: 225,
             gnd: 0,
@@ -90,7 +95,7 @@ impl Plant {
 fn nmc(cells: u32, soc: f64) -> Plant {
     Plant { cells, cap_mah: 2500.0, soc, r_cell: 0.08, v_ocv_offset: 0.0, present: true,
             temp_c: 25.0, i_avg: 0.0, leak_a: 0.0, delivered_mah: 0.0, a1_hold: None,
-            path_open: false }
+            path_open: false, adc_zero: 0 }
 }
 
 struct Run {
@@ -753,4 +758,44 @@ fn no_current_latch_survives_probes() {
         worst = worst.max(ms);
     }
     assert!(worst <= NOI_LATCH_MS as u32 + 2 * CYCLE_MS as u32, "{worst} ms");
+}
+
+// ----- the ADC's offset error (VC-3) ----------------------------------------
+
+#[test]
+fn adc_offset_does_not_fail_the_probe() {
+    // 4 counts read as 8.6 mA through the shunt with no current: above the
+    // probe's 5 mA, so before the GND channel was subtracted every probe
+    // failed and sense-chain latched on a healthy board
+    let mut p = nmc(1, 0.4);
+    p.adc_zero = 4;
+    let mut r = Run::new(factory_default());
+    r.run(&mut p, 30.0, NONE);
+    assert!(r.k.fault().is_none(), "fault {:?}", r.k.fault().map(fault_name));
+    let i = (p.i_avg * 1000.0) as u32;
+    assert!((900..=1050).contains(&i), "i {} mA", i);
+}
+
+#[test]
+fn adc_offset_does_not_hide_an_open_path() {
+    // With the offset an open path read 8.6 mA with the gate on, above the
+    // no-current monitor's 5 mA
+    let mut p = nmc(1, 0.4);
+    p.adc_zero = 4;
+    let mut r = Run::new(factory_default());
+    r.run(&mut p, 5.0, NONE);
+    p.path_open = true;
+    r.run(&mut p, 1.0, NONE);
+    assert!(matches!(r.k.fault(), Some(Fault::NoCurrent)), "fault {:?}", r.k.fault().map(fault_name));
+}
+
+#[test]
+fn implausible_adc_offset_is_an_adc_fault() {
+    // 9 counts (9.7 mV) is beyond any working converter: ADC fault
+    let mut p = nmc(1, 0.4);
+    p.adc_zero = 9;
+    let mut r = Run::new(factory_default());
+    r.run(&mut p, 3.0, NONE);
+    assert_eq!(r.k.duty(), 0);
+    assert!(r.k.fault().is_some(), "no fault");
 }

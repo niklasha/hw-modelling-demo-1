@@ -406,6 +406,39 @@ def test_removal_ends_the_saved_session(vcharge):
     assert status(sim)["state"] == "charging"
 
 
+# The ADC's offset error, input-referred: 4 mV is 3.7 counts against the
+# 1.1 V reference, which reads as 6 to 8 mA through the 0.5 ohm shunt with
+# no current at all
+ADC_OFFSET_UV = 4000
+
+
+def test_adc_offset_does_not_fail_the_probe(vcharge):
+    """VC-3: with the gate off, an ADC offset error reads as current.  Above
+    the probe's 5 mA every probe failed, and sense-chain (a hardware fault,
+    cleared only by service) latched on a healthy board.  vcharge subtracts
+    the ADC's internal GND channel, read against the same reference."""
+    sim = vcharge(board={"battery-soc": 0.4}, adc_offset_uv=ADC_OFFSET_UV)
+    sim.run_for(6)
+    st = status(sim)
+    assert st["fault"] == "none" and st["state"] == "charging", st
+    sim.command("stop", r"^ok stop$")
+    sim.run_for(0.5)
+    assert status(sim)["i_ma"] <= 2
+
+
+def test_adc_offset_does_not_hide_an_open_path(vcharge):
+    """VC-3: the same offset made an open power path read 6 to 8 mA with
+    the gate on, above the no-current monitor's 5 mA"""
+    sim = vcharge(board={"battery-soc": 0.4}, adc_offset_uv=ADC_OFFSET_UV)
+    sim.run_for(3)
+    assert status(sim)["state"] == "charging"
+    t0 = sim.inject(supply_voltage=0.0)
+    sim.expect(r"^fault no-current$", 2)
+    sim.run_for(0.2)
+    off = sim.gate_off_after(t0, min_off=PROBE_GAP)
+    assert off is not None and off - t0 <= 0.5
+
+
 def test_stop_and_start(vcharge):
     """UI-006: stop is immediate.  UI-005: start skips nothing.  The start
     window of SAF-001 is not a one-off check: the kernel keeps counting
