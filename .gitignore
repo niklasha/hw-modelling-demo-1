@@ -2,6 +2,9 @@
 third_party/
 build/
 
+# Cargo build output (rust/vcharge-*)
+target/
+
 # Python and pytest
 __pycache__/
 *.py[cod]

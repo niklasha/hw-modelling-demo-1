@@ -1,0 +1,27 @@
+[package]
+name = "vcharge-avr"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "vcharge"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+avr-device = { version = "0.7", features = ["atmega328p", "rt"] }
+vcharge-core = { path = "../vcharge-core" }
+
+[profile.dev]
+panic = "abort"
+opt-level = "z"
+lto = true
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+lto = true
+codegen-units = 1
+debug = true

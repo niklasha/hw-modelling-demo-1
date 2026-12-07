@@ -1,0 +1,19 @@
+[package]
+name = "vcharge-core"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+verus_builtin = "=0.0.0-2026-11-22-0344"
+verus_builtin_macros = "=0.0.0-2026-12-06-0432"
+
+# vstd uses atomics that AVR lacks; on AVR the proofs are erased anyway
+[target.'cfg(not(target_arch = "avr"))'.dependencies]
+vstd = { version = "=0.0.0-2026-12-06-0432", default-features = false }
+
+[package.metadata.verus]
+verify = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)'] }
