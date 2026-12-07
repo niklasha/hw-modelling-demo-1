@@ -20,6 +20,12 @@ Mock hardware for regression testing the li-charger firmware
 * avr-wdt: watchdog with WDCE sequence, interrupt and reset modes, MCUSR.
 * avr-usart: frame timing for TX (buffer + shift register) and RX.
 * li-charger machine: ATmega328P at 16 MHz plus a board model of the
-  power stage, sense network and Li-ion battery, all exposed as QOM
-  properties under /machine/charger.
+  power stage, sense network, battery bay and expansion panel, all
+  exposed as QOM properties under /machine/charger.
+* li-ion-battery-ecm, li-ion-battery-tremblay: hot-pluggable battery
+  objects (equivalent circuit or Tremblay model) with a lumped thermal
+  model, an optional DW01-style protection circuit and a passive safety
+  monitor; the board's "battery" link holds the pack in the bay.
+* qapi/opts-visitor: implement type_number, so -object accepts number
+  properties (it called a NULL pointer before).
 

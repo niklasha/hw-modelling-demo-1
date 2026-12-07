@@ -101,7 +101,7 @@ summary{cursor:pointer;font-weight:700;padding:6px 0}
 <h1>One PWM switch, two sense lines, one ATmega328P</h1>
 <p class="lead">This is the li-charger board as QEMU emulates it. Firmware for an ATmega328P at 16 MHz runs on it unchanged. It sees the same pins, registers and analog behaviour as on the real board.</p>
 <p class="lead">Every component value and every fault is a QOM property that tests can set while the firmware runs. Nothing on this page assumes a particular firmware.</p>
-<p class="meta">Status 6 Dec 2026. Live: the MCU, the power stage and the built-in battery. Being added: the expansion panel, separate battery objects with thermal and safety models, and the dashboard.</p>
+<p class="meta">Status 7 Dec 2026. Live: the MCU, the power stage, the expansion panel, the dashboard, and a battery bay that takes hot-pluggable battery objects with electrical, thermal and protection models and a 15-check safety monitor.</p>
 <figure class="map">
 <div class="scroll">
 <svg viewBox="0 0 960 640" role="img" aria-label="The power loop runs from the adapter through Q1, D1 and the pack to the shunt; the MCU drives Q1 and senses B+ and B-; the host reaches the machine over serial and QMP">
@@ -158,7 +158,7 @@ summary{cursor:pointer;font-weight:700;padding:6px 0}
 <text x="840" y="252">thermal mass</text>
 <text x="840" y="270">protection (BMS)</text>
 <text x="840" y="288">safety monitor</text>
-<text class="ts" x="840" y="314">battery-*</text>
+<text class="ts" x="840" y="314">/objects/battery0</text>
 <text class="tn" x="700" y="342">RC filter</text>
 <text x="700" y="360">10k, 100 nF</text>
 <text x="700" y="378">τ 1.0 ms</text>
@@ -176,7 +176,7 @@ summary{cursor:pointer;font-weight:700;padding:6px 0}
 <text x="440" y="336">GPIO ports B, C, D</text>
 <text class="ts" x="440" y="372">/machine/mcu</text>
 <text x="238" y="392">LED D13 · PB5</text>
-<text class="tn" x="275" y="568">Expansion panel (being added)</text>
+<text class="tn" x="275" y="568">Expansion panel</text>
 <text x="275" y="587">Buttons PD2–PD5 · pots ADC2, ADC3</text>
 <text x="275" y="605">Aux LEDs PB2–PB4 · die temp ADC8</text>
 <text class="tn" x="685" y="568">Host: QMP socket and serial socket</text>
@@ -214,11 +214,11 @@ summary{cursor:pointer;font-weight:700;padding:6px 0}
 <div class="card"><h3><i style="background:var(--red)"></i>Supply</h3><p>A laptop adapter: an open-circuit voltage behind a source resistance, with a constant-current limit. Setting the voltage to 0 V models a missing adapter or an open power path.</p><div class="props mono">supply-voltage · supply-resistance · supply-current-limit · supply-current</div></div>
 <div class="card"><h3><i style="background:var(--red)"></i>Pass element and gate drive</h3><p>Q1, an IRF5305 P-FET on the high side, is driven through Q2, a BC547, from D9. Q1 is on while D9 is high. The board reads the duty cycle and period from the Timer1 OC1A output.</p><p>With D9 an input and its pull-up enabled, <code>gate-pullup-on</code> decides whether the weak pull-up turns Q1 on. It is on by default, as on the real board.</p><div class="props mono">fet-rds-on · gate-pullup-on · gate-duty · gate-on-time · gate-history</div></div>
 <div class="card"><h3><i style="background:var(--red)"></i>Diode and wiring</h3><p>D1, a BY255, blocks current from the pack back into the adapter. Wire and contact resistance sit in series with the pack. The output capacitance and the divider set the voltage at open terminals.</p><div class="props mono">diode-vf · diode-resistance · wire-resistance · output-capacitance</div></div>
-<div class="card"><h3><i style="background:var(--red)"></i>Battery pack</h3><p>N cells in series, with an OCV(SoC) curve, ohmic R0 and an R1‖C1 polarization stage. A constant-current load and an OCV offset can be injected as faults.</p><p>State of charge and OCV are writable.</p><div class="props mono">battery-cells · battery-capacity · battery-r0 · battery-r1 · battery-c1 · battery-load-current · battery-ocv-offset · battery-connected · battery-soc · battery-ocv</div></div>
+<div class="card"><h3><i style="background:var(--red)"></i>Battery pack</h3><p>A separate QOM object in the board's battery bay, linked through <code>battery</code>. <code>li-ion-battery-ecm</code> has an OCV table per chemistry (NMC, LCO, LFP, LTO), up to two RC pairs and hysteresis; <code>li-ion-battery-tremblay</code> is the modified Shepherd model.</p><p>Both add R0 that falls with temperature, a lumped thermal mass, an optional DW01-style protection circuit and a safety monitor with 15 checks. Packs hot-swap at run time. The board's <code>battery-*</code> properties are aliases for the pack in the bay.</p><div class="props mono">battery · battery-default · battery-connected · chemistry · cells · capacity · soc · ocv · temperature · ambient · internal-short · protection · trip · safety · safety-spec</div></div>
 <div class="card"><h3><i style="background:var(--blue)"></i>Voltage sense</h3><p>A 180 kΩ / 10 kΩ divider from B+ to ADC0, with 100 nF. The 0.95 ms time constant averages the PWM. An enabled pull-up on PC0 disturbs the reading, as on hardware.</p><div class="props mono">divider-top · divider-bottom · a0-capacitance · mcu-pullup · v1 · adc0-voltage</div></div>
 <div class="card"><h3><i style="background:var(--blue)"></i>Current sense</h3><p>A 0.5 Ω low-side shunt between B− and ground, read on ADC1 through 10 kΩ and 100 nF (τ 1 ms). The pack voltage is V1 − V2.</p><div class="props mono">shunt-resistance · a1-resistance · a1-capacitance · v2 · adc1-voltage · battery-current</div></div>
 <div class="card"><h3><i style="background:var(--amber)"></i>MCU core and timers</h3><p>An ATmega328P at 16 MHz with 32 KiB flash, 2 KiB SRAM and 1 KiB EEPROM. Timers 0, 1 and 2 are 8 and 16 bit, with all waveform generation modes. Their output compare drives the board.</p><p>The watchdog counts its resets, and the EEPROM persists in a raw image file.</p><div class="props mono">/machine/mcu/timer0..2 · wdt reset-count · avr-eeprom.drive · vcc</div></div>
-<div class="card"><h3><i style="background:var(--amber)"></i>Indication and panel</h3><p>The status LED is on D13, and its history records every change. The expansion panel, being added, has four buttons on PD2 to PD5 (active low) and two potentiometers on ADC2 and ADC3. It also adds three dimmable LEDs on PB2 to PB4 and the die temperature on ADC8.</p><div class="props mono">led · led-toggles · led-history · button0..3 · pot0..1 · aux-led0..2 · mcu-temperature</div></div>
+<div class="card"><h3><i style="background:var(--amber)"></i>Indication and panel</h3><p>The status LED is on D13, and its history records every change. The expansion panel has four buttons on PD2 to PD5 (active low) and two potentiometers on ADC2 and ADC3. It also adds three dimmable LEDs on PB2 to PB4 and the die temperature on ADC8.</p><div class="props mono">led · led-toggles · led-history · button0..3 · pot0..1 · aux-led0..2 · mcu-temperature</div></div>
 <div class="card"><h3><i style="background:var(--green)"></i>Serial interface</h3><p>USART0 with real frame timing, so 115200 baud takes real virtual time. It is exposed as a QEMU character device, usually a Unix socket.</p><div class="props mono">-serial chardev:ser0</div></div>
 </div>
 </div></section>
@@ -260,12 +260,12 @@ summary{cursor:pointer;font-weight:700;padding:6px 0}
 <tr><td class="mono">PC0</td><td>A0</td><td>ADC0</td><td>B+ divider</td><td><span class="tag ok">modelled</span></td></tr>
 <tr><td class="mono">PC1</td><td>A1</td><td>ADC1</td><td>Shunt RC filter</td><td><span class="tag ok">modelled</span></td></tr>
 <tr><td class="mono">PD0, PD1</td><td>D0, D1</td><td>RXD, TXD</td><td>Host serial (chardev)</td><td><span class="tag ok">modelled</span></td></tr>
-<tr><td class="mono">PD2–PD5</td><td>D2–D5</td><td>Buttons 0–3, active low, panel pull-ups</td><td>Expansion panel</td><td><span class="tag new">being added</span></td></tr>
-<tr><td class="mono">PC2, PC3</td><td>A2, A3</td><td>Potentiometers 0 and 1, 0 to Vcc</td><td>Expansion panel</td><td><span class="tag new">being added</span></td></tr>
-<tr><td class="mono">PB2</td><td>D10</td><td>Aux LED 0, OC1B PWM</td><td>Expansion panel</td><td><span class="tag new">being added</span></td></tr>
-<tr><td class="mono">PB3</td><td>D11</td><td>Aux LED 1, OC2A PWM</td><td>Expansion panel</td><td><span class="tag new">being added</span></td></tr>
-<tr><td class="mono">PB4</td><td>D12</td><td>Aux LED 2, GPIO</td><td>Expansion panel</td><td><span class="tag new">being added</span></td></tr>
-<tr><td class="mono">ADC8</td><td>none</td><td>Die temperature, about 314 mV at 25 °C</td><td><code>mcu-temperature</code></td><td><span class="tag new">being added</span></td></tr>
+<tr><td class="mono">PD2–PD5</td><td>D2–D5</td><td>Buttons 0–3, active low, panel pull-ups</td><td>Expansion panel</td><td><span class="tag ok">modelled</span></td></tr>
+<tr><td class="mono">PC2, PC3</td><td>A2, A3</td><td>Potentiometers 0 and 1, 0 to Vcc</td><td>Expansion panel</td><td><span class="tag ok">modelled</span></td></tr>
+<tr><td class="mono">PB2</td><td>D10</td><td>Aux LED 0, OC1B PWM</td><td>Expansion panel</td><td><span class="tag ok">modelled</span></td></tr>
+<tr><td class="mono">PB3</td><td>D11</td><td>Aux LED 1, OC2A PWM</td><td>Expansion panel</td><td><span class="tag ok">modelled</span></td></tr>
+<tr><td class="mono">PB4</td><td>D12</td><td>Aux LED 2, GPIO</td><td>Expansion panel</td><td><span class="tag ok">modelled</span></td></tr>
+<tr><td class="mono">ADC8</td><td>none</td><td>Die temperature, about 314 mV at 25 °C</td><td><code>mcu-temperature</code></td><td><span class="tag ok">modelled</span></td></tr>
 <tr><td class="mono">PC6</td><td>RESET</td><td>Reset button</td><td>QMP <code>system_reset</code></td><td><span class="tag ok">modelled</span></td></tr>
 <tr><td class="mono">PB0, PC4, PC5, PD6, PD7</td><td>D8, A4, A5, D6, D7</td><td>Not connected. Inputs read their pull-up level, or low.</td><td>Nothing (TWI and comparator not modelled)</td><td><span class="tag stub">free</span></td></tr>
 </tbody></table></div>
@@ -332,19 +332,19 @@ summary{cursor:pointer;font-weight:700;padding:6px 0}
 <div class="stack3">
 <div class="layer"><h3>Clients</h3><div class="items">
 <div class="chip"><b>pytest harness</b><span>tests/licharger: LiChargerSim, EEPROM image builder</span></div>
-<div class="chip"><b>Dashboard</b><span>tools/dashboard, HTTP and SSE on 127.0.0.1 (being built)</span></div>
+<div class="chip"><b>Dashboard</b><span>tools/dashboard, HTTP and SSE on 127.0.0.1</span></div>
 <div class="chip"><b>Any QMP client</b><span>socat, Python, CI scripts</span></div>
 </div></div>
 <div class="layer"><h3>Interfaces</h3><div class="items">
-<div class="chip"><b>QMP socket</b><span>qom-get, qom-set, qom-list-get, stop, cont, system_reset, object-add</span></div>
+<div class="chip"><b>QMP socket</b><span>qom-get, qom-set, qom-list-get, stop, cont, system_reset, object-add, object-del</span></div>
 <div class="chip"><b>Serial socket</b><span>USART0 through -chardev</span></div>
 <div class="chip"><b>EEPROM image</b><span>1 KiB raw file, persists across runs</span></div>
 <div class="chip"><b>qemu.log</b><span>-d guest_errors,unimp,invalid_mem</span></div>
 </div></div>
 <div class="layer"><h3>QOM objects</h3><div class="items">
 <div class="chip"><b>/machine/mcu</b><span>cpu, gpiob/c/d, timer0..2, adc, eeprom, wdt, usart0, power0</span></div>
-<div class="chip"><b>/machine/charger</b><span>supply, power path, sense network, battery, faults, observables</span></div>
-<div class="chip"><b>/objects/battery*</b><span>li-ion-battery-ecm and -tremblay, hot-pluggable (being built)</span></div>
+<div class="chip"><b>/machine/charger</b><span>supply, power path, sense network, battery bay, faults, observables</span></div>
+<div class="chip"><b>/objects/battery*</b><span>li-ion-battery-ecm and -tremblay, hot-pluggable; battery0 is the default pack</span></div>
 </div></div>
 <div class="layer"><h3>Time base</h3><div class="items">
 <div class="chip"><b>-icount shift=6,sleep=off</b><span>64 ns per instruction, about 15.6 MIPS, deterministic. About 2.5 times real time on a desktop.</span></div>
@@ -355,15 +355,16 @@ summary{cursor:pointer;font-weight:700;padding:6px 0}
 
 <section id="properties" class="band"><div class="wrap">
 <h2>Every parameter is a property, at start-up or at run time</h2>
-<p>Set any of them at start-up with <code>-global li-charger-board.&lt;name&gt;=&lt;value&gt;</code>, or while running with QMP <code>qom-set</code> on <code>/machine/charger</code>. Writable observables reset their counters or set the battery's state.</p>
+<p>Set any of them at start-up with <code>-global li-charger-board.&lt;name&gt;=&lt;value&gt;</code>, or while running with QMP <code>qom-set</code> on <code>/machine/charger</code>. Writable observables reset their counters or set the battery's state. A battery object takes <code>-object li-ion-battery-ecm,id=&lt;id&gt;,&lt;name&gt;=&lt;value&gt;</code> at start-up, or <code>object-add</code> and <code>qom-set</code> on <code>/objects/&lt;id&gt;</code> while running.</p>
 <div class="scroll"><table class="stack">
 <thead><tr><th>Kind</th><th>Properties</th></tr></thead>
 <tbody>
 <tr><td>Supply and power path</td><td class="mono">supply-voltage, supply-resistance, supply-current-limit, fet-rds-on, diode-vf, diode-resistance, shunt-resistance, wire-resistance, output-capacitance</td></tr>
 <tr><td>Sense network</td><td class="mono">divider-top, divider-bottom, a0-capacitance, a1-resistance, a1-capacitance, mcu-pullup, vcc</td></tr>
-<tr><td>Battery</td><td class="mono">battery-cells, battery-capacity (Ah per cell), battery-r0, battery-r1, battery-c1, battery-load-current, battery-ocv-offset</td></tr>
+<tr><td>Battery bay</td><td class="mono">battery (link, "" when empty), battery-default; aliases for the pack in the bay: battery-cells, battery-capacity (Ah per cell), battery-r0, battery-r1, battery-c1, battery-load-current, battery-ocv-offset, battery-soc, battery-ocv, battery-polarization</td></tr>
+<tr><td>Battery object</td><td class="mono">chemistry, cells, capacity, soc, ocv, r0, r-temp-coeff, thermal-mass, thermal-resistance, ambient, temperature, load-current, ocv-offset, internal-short, protection, prot-*, safe-*, reset-monitor; read-only voltage, current, current-peak, emf, resistance, heat, heating-rate, trip, safety, safety-spec</td></tr>
 <tr><td>Faults (bool)</td><td class="mono">battery-connected, output-short, gate-pullup-on</td></tr>
-<tr><td>Observables</td><td class="mono">time, gate-duty, gate-on-time, battery-soc, battery-ocv, battery-polarization, battery-voltage, battery-current, on-current, supply-current, charge, v1, v2, adc0-voltage, adc1-voltage, max-cell-voltage, max-current, led, led-toggles, led-history, gate-history</td></tr>
+<tr><td>Observables</td><td class="mono">time, gate-duty, gate-on-time, battery-voltage, battery-current, on-current, supply-current, charge, v1, v2, adc0-voltage, adc1-voltage, max-cell-voltage, max-current, led, led-toggles, led-history, gate-history</td></tr>
 <tr><td>MCU devices</td><td class="mono">avr-adc.noise-lsb, avr-adc.aref-uv, avr-eeprom.drive, /machine/mcu/wdt reset-count</td></tr>
 </tbody></table></div>
 <p class="meta"><code>led-history</code> and <code>gate-history</code> hold the last 128 changes as <code>t_ns:value</code>.</p>
@@ -412,12 +413,12 @@ socat - UNIX-CONNECT:/tmp/lc-qmp.sock             # then, one per line:
 <tbody>
 <tr><td>Power stage</td><td>Averaged per PWM period, adapter current limit, output capacitance hold</td><td>Ripple, switching losses, MOSFET temperature</td></tr>
 <tr><td>Sense chain</td><td>Dividers, RC filters, pull-up disturbance, ADC timing, optional noise</td><td>Component tolerance and drift (set by property instead)</td></tr>
-<tr><td>Battery</td><td>OCV(SoC), R0, one RC pair, capacity, load, faults</td><td>Temperature, ageing, cell imbalance (coming with the battery objects)</td></tr>
+<tr><td>Battery</td><td>OCV(SoC) per chemistry, R0 with temperature, up to two RC pairs, hysteresis, lumped thermal mass, protection circuit, safety monitor, faults (OCV offset, internal short, load)</td><td>Ageing, cell imbalance, heat flow between cells, the exothermic reactions of runaway</td></tr>
 <tr><td>MCU</td><td>GPIO, timers, ADC, EEPROM, watchdog, USART, reset</td><td>INT0/1, pin change, comparator, TWI, SPI, sleep control, CLKPR, OCR double buffering, timer input capture, asynchronous Timer2</td></tr>
 <tr><td>Timing</td><td>Deterministic virtual time, peripheral timing in clock cycles</td><td>Instruction cycle counts: every instruction takes 64 ns</td></tr>
 <tr><td>Supply</td><td>Ideal MCU supply</td><td>Brown-out, supply noise, ESD and EMC</td></tr>
 </tbody></table></div>
-<p class="meta">The li-charger reference firmware passes the regression suite on this model: 22 passed, 1 skipped, 3 expected failures that document firmware defects.</p>
+<p class="meta">The li-charger reference firmware passes the regression suite on this model: 44 passed, 1 skipped, 3 expected failures that document firmware defects. Five battery tests record unsafe handling it does not prevent, such as charging an LFP pack toward 4.2 V.</p>
 </div></section>
 
 <script>

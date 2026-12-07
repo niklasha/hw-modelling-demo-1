@@ -100,8 +100,12 @@ The middle column has two cards.
 The right column has three cards.
 
 **Safety monitor**
-- The checks of the battery model's safety monitor, with their limits and
-  violation counts.
+- The 15 checks of the battery's safety monitor, each with its safe range.
+- A check that is violated now is red. One that was violated earlier keeps
+  a red ring and shows its worst value, count and total time.
+- Hover over a check for its description, the requirement IDs and when it
+  was first violated.
+- A new violation raises a toast. *Reset* clears the monitor.
 
 **Fault injection**
 - The faults are:
@@ -119,8 +123,10 @@ The right column has three cards.
 - the serial console, with command history (↑ and ↓), Follow, Copy, and the
   `.`, `r` and `h` commands;
 - the GPIO ports, bit by bit, with the watchdog counters;
-- the electrical measurements;
-- the thermal state.
+- the electrical measurements: the board's, then the pack's (EMF,
+  resistance, peak current, charge in and out, protection state);
+- the thermal state: cell and ambient temperature, heat, heating rate,
+  thermal mass and resistance, and the time constant.
 
 You can undo every parameter change with Ctrl+Z or the toast's Undo
 button. Firmware ERROR lines, battery removal, watchdog resets and a QEMU
@@ -162,9 +168,10 @@ With the QOM battery models, the battery API changes:
 - *remove* uses `object-del`;
 - *insert* and *eject* set the board's `battery` link.
 
-The current QEMU build has no li-ion-battery types. The dashboard
-therefore uses the board model, and the thermal and safety views stay
-unavailable.
+The current QEMU build has both models (`li-ion-battery-ecm` and
+`li-ion-battery-tremblay`), so the dashboard uses the QOM model and shows
+the thermal and safety views. The board's default pack is
+`/objects/battery0`.
 
 ## HTTP API
 

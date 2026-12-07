@@ -1181,11 +1181,22 @@
     ];
     const bat = activeBattery();
     if (bat && S.batteries.model === "qom") {
-      for (const [k, v] of Object.entries(bat.properties)) {
-        if (/voltage|current|soc|ocv|resist|capac|charge|^r\d|^c\d/.test(k) && typeof v === "number") {
-          rows.push([`${bat.id}: ${k}`, +v.toPrecision(5), ""]);
-        }
-      }
+      const p = bat.properties;
+      const prec = (v, n = 5) => (isNum(v) ? +v.toPrecision(n) : null);
+      const mill = (v) => (isNum(v) ? (v * 1000).toFixed(2) : null);
+      rows.push(
+        [`${bat.id} · model`, `${bat.type.replace("li-ion-battery-", "")} · ${p.chemistry || "?"} · ${p.cells ?? "?"}S`, ""],
+        [`${bat.id} · pack voltage`, prec(p.voltage), "V"],
+        [`${bat.id} · cell voltage`, prec(p["cell-voltage"]), "V"],
+        [`${bat.id} · EMF`, prec(p.emf), "V"],
+        [`${bat.id} · resistance`, mill(p.resistance), "mΩ"],
+        [`${bat.id} · current`, prec(p.current), "A"],
+        [`${bat.id} · peak charge current`, prec(p["current-peak"]), "A"],
+        [`${bat.id} · charge in / out`, isNum(p["charge-in"]) ? `${mill(p["charge-in"])} / ${mill(p["charge-out"])}` : null, "mAh"],
+        [`${bat.id} · energy in`, mill(p["energy-in"]), "mWh"],
+        [`${bat.id} · cell voltage range`, isNum(p["min-cell-voltage"]) ? `${p["min-cell-voltage"].toFixed(3)} … ${p["max-cell-voltage"].toFixed(3)}` : null, "V"],
+        [`${bat.id} · protection`, p.protection === undefined ? null : p.protection ? `fitted · ${p.trip === "none" ? "closed" : `TRIPPED (${p.trip})`} · ${p.trips ?? 0} trips` : "none", ""],
+      );
     }
     kv($("#elec-kv"), rows);
   }
@@ -1197,15 +1208,24 @@
     $("#thermal-empty").hidden = thermalOk;
     $("#thermal-kv").hidden = !thermalOk;
     if (thermalOk) {
-      const rows = Object.entries(props)
-        .filter(([k, v]) => /temp|heat|thermal|ambient/.test(k) && typeof v === "number")
-        .map(([k, v]) => [k, +v.toPrecision(5), /temp|ambient/.test(k) && !/coeff/.test(k) ? "°C" : ""]);
+      const units = {
+        temperature: "°C", ambient: "°C", "max-temperature": "°C", heat: "W",
+        "heating-rate": "°C/min", "thermal-mass": "J/K", "thermal-resistance": "K/W",
+        "r-temp-coeff": "1/K", "safe-t-runaway": "°C",
+      };
+      const rows = Object.keys(units)
+        .filter((k) => typeof props[k] === "number")
+        .map((k) => [k, +props[k].toPrecision(5), units[k]]);
+      if (isNum(props["thermal-mass"]) && isNum(props["thermal-resistance"])) {
+        rows.push(["time constant", +(props["thermal-mass"] * props["thermal-resistance"] / 60).toPrecision(3), "min"]);
+      }
       kv($("#thermal-kv"), rows.length ? rows : [["No thermal properties", "—", ""]]);
     }
     const safetyOk = !!(S.features.safety && props);
     $("#safety-empty").hidden = safetyOk;
     $("#safety-list").hidden = !safetyOk;
     const tag = $("#safety-tag");
+    $("#btn-safety-reset").hidden = !safetyOk;
     if (!safetyOk) {
       tag.className = "tag";
       tag.textContent = S.features.safety ? "no battery" : "unavailable";
@@ -1214,16 +1234,20 @@
     renderSafety(props);
   }
 
-  /* The battery model's safety monitor, exported as a JSON property:
-   * [{id, description, limit|min|max, unit, value, ok, violations, total_s}] */
+  /* The battery model's safety monitor.  "safety" is the live report
+   * {ok, violations, first, time_s, checks: [{name, violated, active, count,
+   * first_s, worst, total_s, limit, unit}]}, "safety-spec" the static
+   * definition of each check (op, description, when, requirements). */
+  function parseJson(v) {
+    if (typeof v !== "string") return null;
+    try { return JSON.parse(v); } catch (e) { return null; }
+  }
+
   function renderSafety(props) {
     const host = $("#safety-list"), tag = $("#safety-tag");
-    let checks = null;
-    if (typeof props.safety === "string") {
-      try { checks = JSON.parse(props.safety); } catch (e) { checks = null; }
-    }
-    if (checks && !Array.isArray(checks)) checks = checks.checks || null;
-    if (!Array.isArray(checks)) {
+    const report = parseJson(props.safety);
+    const checks = report && Array.isArray(report.checks) ? report.checks : null;
+    if (!checks) {
       tag.className = "tag"; tag.textContent = "no data";
       if (host.dataset.sig !== "none") {
         host.dataset.sig = "none";
@@ -1231,34 +1255,63 @@
       }
       return;
     }
-    const violations = checks.reduce((n, c) => n + (c.violations || (c.ok === false ? 1 : 0)), 0);
-    const active = checks.filter((c) => c.ok === false);
-    tag.className = `tag ${active.length || violations ? "bad" : "ok"}`;
-    tag.textContent = `${checks.length} checks · ${violations} violation${violations === 1 ? "" : "s"}`;
-    const sig = JSON.stringify(checks);
+    const spec = {};
+    for (const c of (parseJson(props["safety-spec"]) || {}).checks || []) spec[c.name] = c;
+    const violated = checks.filter((c) => c.violated).length;
+    const active = checks.filter((c) => c.active);
+    tag.className = `tag ${violated ? "bad" : "ok"}`;
+    tag.textContent = violated ? `${violated} of ${checks.length} violated` : `${checks.length} checks · OK`;
+    const num = (v) => +(+v).toPrecision(4);
+    // The safe range, i.e. the negation of the violation condition
+    const allowed = (c, sp) => {
+      const u = c.unit ? ` ${c.unit}` : "";
+      const op = sp && sp.op;
+      if (Array.isArray(c.limit)) return `${num(c.limit[0])} … ${num(c.limit[1])}${u}`;
+      if (typeof c.limit === "number") {
+        if (op === "<") return `≥ ${num(c.limit)}${u}`;
+        if (op === "true") return `never (${sp.signal.replace(/_/g, " ")})`;
+        return `≤ ${num(c.limit)}${u}`;
+      }
+      return sp && sp.signal ? `never (${sp.signal.replace(/_/g, " ")})` : "";
+    };
+    const sig = JSON.stringify(checks.map((c) => [c.name, c.active, c.count, c.limit,
+      c.worst === null ? null : num(c.worst), Math.round((c.total_s || 0) * 10)]));
     if (host.dataset.sig !== sig) {
       host.dataset.sig = sig;
-      const limit = (c) => {
-        const u = c.unit ? ` ${c.unit}` : "";
-        if (isNum(c.min) && isNum(c.max)) return `${c.min} … ${c.max}${u}`;
-        if (isNum(c.max)) return `≤ ${c.max}${u}`;
-        if (isNum(c.min)) return `≥ ${c.min}${u}`;
-        if (c.limit !== undefined) return `${c.op || "≤"} ${c.limit}${u}`;
-        return c.description || "";
-      };
       host.replaceChildren(...checks.map((c) => {
-        const bad = c.ok === false;
-        const was = !bad && (c.violations || 0) > 0;
-        const now = isNum(c.value) ? `${+c.value.toPrecision(4)}${c.unit ? ` ${c.unit}` : ""} · ` : "";
-        return el("div", { class: `check${bad ? " bad" : was ? " was" : ""}`, title: c.description || "" },
+        const sp = spec[c.name];
+        const cls = c.active ? " bad" : c.violated ? " was" : "";
+        const when = sp && sp.when && sp.when !== "always" ? ` while ${sp.when}` : "";
+        const title = [sp ? `${sp.description}${when}.` : c.name,
+          sp && sp.requirements ? `Requirements: ${sp.requirements.join(", ")}` : "",
+          sp && sp.hold_s ? `Recorded after ${num(sp.hold_s)} s.` : "",
+          c.violated ? `First at T+${c.first_s.toFixed(2)} s; worst ${num(c.worst)}${c.unit ? ` ${c.unit}` : ""}.` : ""]
+          .filter(Boolean).join("\n");
+        const cnt = c.violated
+          ? `${num(c.worst)}${c.unit ? ` ${c.unit}` : ""} · ${c.count}× · ${(c.total_s || 0).toFixed(1)} s`
+          : "0×";
+        return el("div", { class: `check${cls}`, title },
           el("i", { "aria-hidden": "true" }),
-          el("span", {}, c.name || c.id || "check", el("span", { class: "lim", text: limit(c) })),
-          el("span", { class: "cnt", text: `${now}${c.violations || 0}×${isNum(c.total_s) ? ` · ${c.total_s.toFixed(1)} s` : ""}` }));
+          el("span", {}, c.name, el("span", { class: "lim", text: allowed(c, sp) })),
+          el("span", { class: "cnt", text: cnt }));
       }));
     }
-    const bad = active.map((c) => c.name || c.id).join(", ");
+    const bad = active.map((c) => c.name).join(", ");
     if (bad && bad !== S.lastSafetyBad) toast("Safety violation", { kind: "bad", sub: bad, timeout: 7000 });
     S.lastSafetyBad = bad;
+  }
+
+  function initSafety() {
+    $("#btn-safety-reset").addEventListener("click", async () => {
+      const bat = activeBattery();
+      if (!bat || S.batteries.model !== "qom") return;
+      const ok = await setProps([{ path: bat.path, prop: "reset-monitor", value: true }],
+        { undoable: false, quiet: true });
+      if (ok) {
+        S.lastSafetyBad = "";
+        toast("Safety monitor reset", { sub: `${bat.id}: violations, statistics and trips cleared` });
+      }
+    });
   }
 
   function initElectrical() {
@@ -1920,6 +1973,7 @@
     initPanel();
     initTabs();
     initElectrical();
+    initSafety();
     initConsole();
     initKeys();
     Charts.init();

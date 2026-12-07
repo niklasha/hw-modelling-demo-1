@@ -20,51 +20,65 @@ Mock hardware for regression testing the li-charger firmware
 * avr-wdt: watchdog with WDCE sequence, interrupt and reset modes, MCUSR.
 * avr-usart: frame timing for TX (buffer + shift register) and RX.
 * li-charger machine: ATmega328P at 16 MHz plus a board model of the
-  power stage, sense network and Li-ion battery, all exposed as QOM
-  properties under /machine/charger.
+  power stage, sense network, battery bay and expansion panel, all
+  exposed as QOM properties under /machine/charger.
+* li-ion-battery-ecm, li-ion-battery-tremblay: hot-pluggable battery
+  objects (equivalent circuit or Tremblay model) with a lumped thermal
+  model, an optional DW01-style protection circuit and a passive safety
+  monitor; the board's "battery" link holds the pack in the bay.
+* qapi/opts-visitor: implement type_number, so -object accepts number
+  properties (it called a NULL pointer before).
 
 ---
- hw/adc/Kconfig                 |   3 +
- hw/adc/avr_adc.c               | 493 ++++++++++++++++++++
- hw/adc/meson.build             |   1 +
- hw/adc/trace-events            |   5 +
- hw/avr/Kconfig                 |  13 +-
- hw/avr/atmega.c                | 141 ++++--
- hw/avr/atmega.h                |  13 +-
- hw/avr/li_charger.c            | 182 ++++++++
- hw/avr/li_charger_board.c      | 997 +++++++++++++++++++++++++++++++++++++++++
- hw/avr/li_charger_board.h      | 128 ++++++
- hw/avr/meson.build             |   1 +
- hw/char/avr_usart.c            | 120 ++++-
- hw/gpio/Kconfig                |   3 +
- hw/gpio/avr_gpio.c             | 216 +++++++++
- hw/gpio/meson.build            |   1 +
- hw/gpio/trace-events           |   4 +
- hw/nvram/Kconfig               |   3 +
- hw/nvram/avr_eeprom.c          | 349 +++++++++++++++
- hw/nvram/meson.build           |   1 +
- hw/nvram/trace-events          |   5 +
- hw/timer/Kconfig               |   2 +-
- hw/timer/avr_timer.c           | 852 +++++++++++++++++++++++++++++++++++
- hw/timer/avr_timer16.c         | 620 -------------------------
- hw/timer/meson.build           |   2 +-
- hw/timer/trace-events          |  16 +-
- hw/watchdog/Kconfig            |   3 +
- hw/watchdog/avr_wdt.c          | 340 ++++++++++++++
- hw/watchdog/meson.build        |   1 +
- hw/watchdog/trace-events       |   6 +
- include/hw/adc/avr_adc.h       |  70 +++
- include/hw/char/avr_usart.h    |  15 +
- include/hw/gpio/avr_gpio.h     |  57 +++
- include/hw/nvram/avr_eeprom.h  |  50 +++
- include/hw/timer/avr_timer.h   |  93 ++++
- include/hw/timer/avr_timer16.h |  93 ----
- include/hw/watchdog/avr_wdt.h  |  43 ++
- target/avr/cpu.c               |   6 +
- target/avr/cpu.h               |  12 +
- target/avr/helper.c            |  14 +-
- target/avr/translate.c         |   2 +
- 40 files changed, 4207 insertions(+), 769 deletions(-)
+ hw/adc/Kconfig                    |    3 +
+ hw/adc/avr_adc.c                  |  493 ++++++++++++++
+ hw/adc/meson.build                |    1 +
+ hw/adc/trace-events               |    5 +
+ hw/avr/Kconfig                    |   14 +-
+ hw/avr/atmega.c                   |  141 +++-
+ hw/avr/atmega.h                   |   13 +-
+ hw/avr/li_charger.c               |  182 +++++
+ hw/avr/li_charger_board.c         | 1152 +++++++++++++++++++++++++++++++
+ hw/avr/li_charger_board.h         |  128 ++++
+ hw/avr/meson.build                |    1 +
+ hw/char/avr_usart.c               |  120 +++-
+ hw/gpio/Kconfig                   |    3 +
+ hw/gpio/avr_gpio.c                |  216 ++++++
+ hw/gpio/meson.build               |    1 +
+ hw/gpio/trace-events              |    4 +
+ hw/misc/Kconfig                   |    3 +
+ hw/misc/li_ion_battery.c          | 1358 +++++++++++++++++++++++++++++++++++++
+ hw/misc/li_ion_battery_ecm.c      |  279 ++++++++
+ hw/misc/li_ion_battery_tremblay.c |  147 ++++
+ hw/misc/meson.build               |    7 +
+ hw/nvram/Kconfig                  |    3 +
+ hw/nvram/avr_eeprom.c             |  349 ++++++++++
+ hw/nvram/meson.build              |    1 +
+ hw/nvram/trace-events             |    5 +
+ hw/timer/Kconfig                  |    2 +-
+ hw/timer/avr_timer.c              |  852 +++++++++++++++++++++++
+ hw/timer/avr_timer16.c            |  620 -----------------
+ hw/timer/meson.build              |    2 +-
+ hw/timer/trace-events             |   16 +-
+ hw/watchdog/Kconfig               |    3 +
+ hw/watchdog/avr_wdt.c             |  340 ++++++++++
+ hw/watchdog/meson.build           |    1 +
+ hw/watchdog/trace-events          |    6 +
+ include/hw/adc/avr_adc.h          |   70 ++
+ include/hw/char/avr_usart.h       |   15 +
+ include/hw/gpio/avr_gpio.h        |   57 ++
+ include/hw/misc/li_ion_battery.h  |  280 ++++++++
+ include/hw/nvram/avr_eeprom.h     |   50 ++
+ include/hw/timer/avr_timer.h      |   93 +++
+ include/hw/timer/avr_timer16.h    |   93 ---
+ include/hw/watchdog/avr_wdt.h     |   43 ++
+ qapi/opts-visitor.c               |   23 +-
+ qapi/qom.json                     |  184 +++++
+ target/avr/cpu.c                  |    6 +
+ target/avr/cpu.h                  |   12 +
+ target/avr/helper.c               |   14 +-
+ target/avr/translate.c            |    2 +
+ 48 files changed, 6641 insertions(+), 772 deletions(-)
 
 diff --git a/hw/adc/Kconfig b/hw/adc/Kconfig
 index 25d2229..9803482 100644
@@ -598,7 +612,7 @@ index 5a4c444..ca70f22 100644
 +avr_adc_write(uint64_t offset, uint8_t value) "write offset:%" PRIu64 " value:0x%02x"
 +avr_adc_sample(unsigned channel, uint32_t vin_uv, uint32_t vref_uv, uint16_t result) "channel %u vin:%uuV vref:%uuV result:%u"
 diff --git a/hw/avr/Kconfig b/hw/avr/Kconfig
-index b29937b..ad2f149 100644
+index b29937b..183eb27 100644
 --- a/hw/avr/Kconfig
 +++ b/hw/avr/Kconfig
 @@ -1,8 +1,12 @@
@@ -615,7 +629,7 @@ index b29937b..ad2f149 100644
  
  config ARDUINO
      bool
-@@ -10,3 +14,10 @@ config ARDUINO
+@@ -10,3 +14,11 @@ config ARDUINO
      depends on AVR
      select AVR_ATMEGA_MCU
      select UNIMP
@@ -626,6 +640,7 @@ index b29937b..ad2f149 100644
 +    depends on AVR
 +    select AVR_ATMEGA_MCU
 +    select UNIMP
++    select LI_ION_BATTERY
 diff --git a/hw/avr/atmega.c b/hw/avr/atmega.c
 index 280f613..8f812de 100644
 --- a/hw/avr/atmega.c
@@ -1118,10 +1133,10 @@ index 0000000..c40d9f7
 +DEFINE_TYPES(li_charger_machine_types)
 diff --git a/hw/avr/li_charger_board.c b/hw/avr/li_charger_board.c
 new file mode 100644
-index 0000000..3285787
+index 0000000..4bd8378
 --- /dev/null
 +++ b/hw/avr/li_charger_board.c
-@@ -0,0 +1,997 @@
+@@ -0,0 +1,1152 @@
 +/*
 + * microfarad-de "li-charger" board model
 + *
@@ -1139,7 +1154,7 @@ index 0000000..3285787
 + *   |                     +--- C4 100n -- GND             RC filtered
 + *  wire                   +--- ADC0
 + *   |
-+ *  [ N cells: OCV(SoC) + R0 + R1||C1 ]
++ *  [ battery bay: li-ion-battery object, emf + R ]
 + *   |
 + *  wire
 + *   |
@@ -1156,6 +1171,25 @@ index 0000000..3285787
 + * simulated with PWM-averaged quantities: the ADC sees the filtered
 + * averages, the battery integrates the average current.  Ripple is not
 + * modelled; use the ADC "noise-lsb" property to add measurement noise.
++ *
++ * The battery is a separate li-ion-battery object (hw/misc/li_ion_battery.c)
++ * with its own electrical, thermal, protection and safety-monitor models,
++ * plugged in through the "battery" link property.  The board creates a
++ * default pack, /objects/battery0 (equivalent circuit model, NMC), unless
++ * "battery-default" is false or a battery is already linked; a user object
++ * with the id "battery0" is used instead of the default.  Packs can be
++ * swapped at run time:
++ *
++ *     object-add qom-type=li-ion-battery-ecm id=lfp chemistry=lfp
++ *     qom-set /machine/charger battery /objects/lfp     (or "" to eject)
++ *
++ * While linked, the board advances the battery's time; the pack is seen as
++ * a Thevenin source (emf, R) with a load at its terminals.  If the pack's
++ * protection circuit opens the charge switch, the charger cannot push
++ * current in but the cells still hold B+ up; if it opens the discharge
++ * switch, the cells cannot hold B+ up between PWM pulses, so an idle
++ * charger reads (almost) 0 V.  The old battery-* properties of the board
++ * are aliases for the properties of the battery in the bay.
 + *
 + * The gate follows the D9 pin: OC1A PWM when Timer1 drives it, otherwise
 + * the port level.  A D9 configured as input with its internal pull-up
@@ -1189,89 +1223,17 @@ index 0000000..3285787
 +#include "qemu/timer.h"
 +#include "hw/core/irq.h"
 +#include "hw/core/qdev-properties.h"
++#include "qobject/qnum.h"
++#include "qom/object_interfaces.h"
++#include "qom/qom-qobject.h"
 +#include "li_charger_board.h"
 +
 +/* Largest integration step: the RC filters have tau ~ 1 ms */
 +#define MAX_STEP_NS     (1 * SCALE_MS)
 +
-+/*
-+ * Open circuit voltage of one NMC cell (LG HE4 like) versus state of
-+ * charge.  The table is extended below 0% (deep discharge, for testing the
-+ * firmware's undervoltage and safe-charge paths) and above 100%
-+ * (overcharge, for testing that the firmware never gets there).
-+ */
-+static const struct {
-+    double soc;
-+    double ocv;
-+} ocv_table[] = {
-+    { -0.020, 2.00 },
-+    {  0.000, 2.50 },
-+    {  0.005, 2.80 },
-+    {  0.020, 3.20 },
-+    {  0.050, 3.40 },
-+    {  0.100, 3.50 },
-+    {  0.200, 3.58 },
-+    {  0.300, 3.64 },
-+    {  0.400, 3.69 },
-+    {  0.500, 3.75 },
-+    {  0.600, 3.83 },
-+    {  0.700, 3.92 },
-+    {  0.800, 4.01 },
-+    {  0.900, 4.09 },
-+    {  0.950, 4.14 },
-+    {  1.000, 4.20 },
-+    {  1.050, 4.35 },
-+    {  1.100, 4.55 },
-+    {  1.200, 5.00 },
-+};
-+
-+#define SOC_MIN (ocv_table[0].soc)
-+#define SOC_MAX (ocv_table[ARRAY_SIZE(ocv_table) - 1].soc)
-+
-+static double cell_ocv(double soc)
-+{
-+    size_t i;
-+
-+    if (soc <= SOC_MIN) {
-+        return ocv_table[0].ocv;
-+    }
-+    for (i = 1; i < ARRAY_SIZE(ocv_table); i++) {
-+        if (soc <= ocv_table[i].soc) {
-+            double f = (soc - ocv_table[i - 1].soc) /
-+                       (ocv_table[i].soc - ocv_table[i - 1].soc);
-+            return ocv_table[i - 1].ocv +
-+                   f * (ocv_table[i].ocv - ocv_table[i - 1].ocv);
-+        }
-+    }
-+    return ocv_table[ARRAY_SIZE(ocv_table) - 1].ocv;
-+}
-+
-+static double cell_soc_for_ocv(double ocv)
-+{
-+    size_t i;
-+
-+    if (ocv <= ocv_table[0].ocv) {
-+        return SOC_MIN;
-+    }
-+    for (i = 1; i < ARRAY_SIZE(ocv_table); i++) {
-+        if (ocv <= ocv_table[i].ocv) {
-+            double f = (ocv - ocv_table[i - 1].ocv) /
-+                       (ocv_table[i].ocv - ocv_table[i - 1].ocv);
-+            return ocv_table[i - 1].soc +
-+                   f * (ocv_table[i].soc - ocv_table[i - 1].soc);
-+        }
-+    }
-+    return SOC_MAX;
-+}
-+
 +static double par(double a, double b)
 +{
 +    return a * b / (a + b);
-+}
-+
-+static unsigned board_cells(LiChargerBoardState *s)
-+{
-+    return MAX(1, (unsigned)lround(s->p.battery_cells));
 +}
 +
 +/* PWM-averaged electrical operating point */
@@ -1283,7 +1245,11 @@ index 0000000..3285787
 +    double v_bm_avg;    /* average B- potential (shunt voltage) */
 +    double v_bat_avg;   /* average battery terminal voltage */
 +    double emf;         /* OCV + polarization of the whole pack */
++    double r_pack;      /* ohmic resistance of the pack */
++    double i_sq;        /* mean square of the cell current */
++    double i_peak;      /* highest instantaneous cell charging current */
 +    double supply_i;    /* average current drawn from the supply */
++    bool connected;     /* a battery is in the circuit */
 +} OperatingPoint;
 +
 +/*
@@ -1301,15 +1267,28 @@ index 0000000..3285787
 +static void board_solve(LiChargerBoardState *s, OperatingPoint *op)
 +{
 +    const LiChargerParams *p = &s->p;
-+    unsigned n = board_cells(s);
++    LiIonBattery *b = s->battery;
 +    double d = s->duty;
 +    double r_front = p->supply_resistance + p->fet_rds_on +
 +                     p->diode_resistance;
++    double r_div = p->divider_top + p->divider_bottom;
++    /* B+ while Q1 conducts with only the sense divider as load */
++    double v_open = MAX(0.0, (p->supply_voltage - p->diode_vf) *
++                             r_div / (r_div + r_front));
++    /* Fraction of v_open B+ keeps when only the divider discharges it */
++    double hold = pwm_hold_fraction(d, s->pwm_period,
++                                    r_div * p->output_capacitance);
++    double load = b ? li_ion_battery_load(b) : 0;
 +
 +    memset(op, 0, sizeof(*op));
-+    op->emf = n * (cell_ocv(s->soc) + p->battery_ocv_offset + s->vpol);
++    if (b) {
++        op->emf = li_ion_battery_emf(b);
++        op->r_pack = li_ion_battery_resistance(b);
++    }
 +    /* With the charger disconnected only the load acts on the cells */
-+    op->i_cell = -p->battery_load_current;
++    op->i_cell = -load;
++    op->i_sq = load * load;
++    op->i_peak = -load;
 +
 +    if (p->output_short) {
 +        /*
@@ -1323,37 +1302,57 @@ index 0000000..3285787
 +        op->i_avg = d * op->i_on;
 +        op->v_bm_avg = op->i_avg * p->shunt_resistance;
 +        op->v_bp_avg = op->v_bm_avg;
-+    } else if (!p->battery_connected) {
++    } else if (!b || !p->battery_connected) {
 +        /*
 +         * Only the 190k sense divider loads the output.  B+ is charged
 +         * through Q1 and D2 while Q1 conducts; D2 then blocks and the
 +         * output capacitance holds B+ up, discharged by the divider only.
 +         */
-+        double r_div = p->divider_top + p->divider_bottom;
-+        double v_on = MAX(0.0, (p->supply_voltage - p->diode_vf) *
-+                               r_div / (r_div + r_front));
-+
-+        op->v_bp_avg = v_on * pwm_hold_fraction(d, s->pwm_period,
-+                                                r_div * p->output_capacitance);
++        op->v_bp_avg = v_open * hold;
 +    } else {
-+        double r_pack = n * p->battery_r0;
++        bool can_charge = li_ion_battery_accepts_charge(b);
++        bool can_discharge = li_ion_battery_accepts_discharge(b);
 +        double r_loop = r_front + p->wire_resistance + p->shunt_resistance +
-+                        r_pack;
-+        double i_on = (p->supply_voltage - p->diode_vf - op->emf +
-+                       r_pack * p->battery_load_current) / r_loop;
-+        double v_bp_on, v_bp_off;
++                        op->r_pack;
++        double v_rest = op->emf - op->r_pack * load;
++        double i_on = 0, v_bp_on;
 +
-+        /* D2 blocks reverse current; the adapter limits its output */
-+        op->i_on = MIN(MAX(0.0, i_on), p->supply_current_limit);
-+        op->i_avg = d * op->i_on;
-+        op->i_cell = op->i_avg - p->battery_load_current;
++        op->connected = true;
++        if (can_charge) {
++            /* D2 blocks reverse current; the adapter limits its output */
++            i_on = (p->supply_voltage - p->diode_vf - op->emf +
++                    op->r_pack * load) / r_loop;
++            i_on = MIN(MAX(0.0, i_on), p->supply_current_limit);
++            v_bp_on = i_on * (p->shunt_resistance + p->wire_resistance) +
++                      op->emf + op->r_pack * (i_on - load);
++        } else if (can_discharge) {
++            /*
++             * Charge switch open: no current flows in, the charger only
++             * loads the divider, the cells hold B+ up through the body
++             * diode of the open switch.
++             */
++            v_bp_on = MAX(v_open, v_rest);
++        } else {
++            v_bp_on = v_open;
++        }
++        op->i_on = i_on;
++        op->i_avg = d * i_on;
++        op->i_cell = op->i_avg - load;
++        op->i_sq = d * (i_on - load) * (i_on - load) +
++                   (1 - d) * load * load;
++        op->i_peak = d > 0 ? i_on - load : -load;
 +
-+        v_bp_on = op->i_on * (p->shunt_resistance + p->wire_resistance) +
-+                  op->emf + r_pack * (op->i_on - p->battery_load_current);
-+        v_bp_off = op->emf - r_pack * p->battery_load_current;
-+        op->v_bp_avg = d * v_bp_on + (1 - d) * v_bp_off;
++        if (can_discharge) {
++            op->v_bp_avg = d * v_bp_on + (1 - d) * v_rest;
++        } else {
++            /*
++             * Discharge switch open: the cells cannot drive B+ between the
++             * PWM pulses, only the output capacitance holds it up.
++             */
++            op->v_bp_avg = v_bp_on * hold;
++        }
 +        op->v_bm_avg = op->i_avg * p->shunt_resistance;
-+        op->v_bat_avg = op->emf + r_pack * op->i_cell;
++        op->v_bat_avg = op->emf + op->r_pack * op->i_cell;
 +    }
 +    op->supply_i = op->i_avg;
 +}
@@ -1393,9 +1392,6 @@ index 0000000..3285787
 +
 +static void board_step(LiChargerBoardState *s, double dt)
 +{
-+    const LiChargerParams *p = &s->p;
-+    unsigned n = board_cells(s);
-+    double tau1 = p->battery_r1 * p->battery_c1;
 +    OperatingPoint op;
 +
 +    board_solve(s, &op);
@@ -1408,16 +1404,18 @@ index 0000000..3285787
 +        s->va[ch] = relax(s->va[ch], v, dt, tau);
 +    }
 +
-+    /* Cells: charge balance and RC polarization */
-+    s->soc += op.i_cell * dt / (3600.0 * p->battery_capacity);
-+    s->soc = MIN(MAX(s->soc, SOC_MIN), SOC_MAX);
-+    s->vpol = relax(s->vpol, op.i_cell * p->battery_r1, dt, tau1);
++    /* Battery: electrical, thermal, protection and safety monitor */
++    if (s->battery) {
++        li_ion_battery_step(s->battery, op.i_cell, op.i_sq, op.i_peak, dt);
++    }
 +
 +    /* Statistics */
 +    s->charge_ah += op.i_avg * dt / 3600.0;
 +    s->gate_on_s += s->duty * dt;
-+    if (p->battery_connected && !p->output_short) {
-+        s->max_cell_voltage = MAX(s->max_cell_voltage, op.v_bat_avg / n);
++    if (op.connected) {
++        s->max_cell_voltage = MAX(s->max_cell_voltage,
++                                  op.v_bat_avg /
++                                  li_ion_battery_cells(s->battery));
 +    }
 +    s->max_current = MAX(s->max_current, op.i_avg);
 +}
@@ -1695,20 +1693,6 @@ index 0000000..3285787
 +          "ATmega328P I/O pull-up resistance, ohm"),
 +    PARAM("vcc", vcc, 5.0, 1.8, 5.5,
 +          "MCU supply voltage, V"),
-+    PARAM("battery-cells", battery_cells, 1, 1, 8,
-+          "Number of cells in series"),
-+    PARAM("battery-capacity", battery_capacity, 2.5, 1e-6, 1000,
-+          "Cell capacity, Ah"),
-+    PARAM("battery-r0", battery_r0, 0.025, 0, 100,
-+          "Cell series resistance, ohm"),
-+    PARAM("battery-r1", battery_r1, 0.015, 0, 100,
-+          "Cell polarization resistance, ohm"),
-+    PARAM("battery-c1", battery_c1, 2000, 1e-6, 1e9,
-+          "Cell polarization capacitance, F"),
-+    PARAM("battery-load-current", battery_load_current, 0, -100, 100,
-+          "Load on the battery pack, A (positive discharges)"),
-+    PARAM("battery-ocv-offset", battery_ocv_offset, 0, -5, 5,
-+          "Shift of the cell OCV curve, V"),
 +    PARAM("pot0", pot0, 0.5, 0, 1,
 +          "Expansion panel potentiometer on ADC2, wiper position 0..1"),
 +    PARAM("pot1", pot1, 0.5, 0, 1,
@@ -1796,9 +1780,6 @@ index 0000000..3285787
 +    OBS_TIME,
 +    OBS_GATE_DUTY,
 +    OBS_GATE_ON_TIME,
-+    OBS_SOC,
-+    OBS_OCV,
-+    OBS_POLARIZATION,
 +    OBS_BAT_VOLTAGE,
 +    OBS_BAT_CURRENT,
 +    OBS_ON_CURRENT,
@@ -1824,11 +1805,6 @@ index 0000000..3285787
 +    { "gate-duty", OBS_GATE_DUTY, false, "MOSFET duty cycle, 0..1" },
 +    { "gate-on-time", OBS_GATE_ON_TIME, true,
 +      "Integral of the gate duty cycle, s (writable, to reset)" },
-+    { "battery-soc", OBS_SOC, true, "Cell state of charge, 0..1" },
-+    { "battery-ocv", OBS_OCV, true,
-+      "Cell open circuit voltage, V (writing sets the state of charge)" },
-+    { "battery-polarization", OBS_POLARIZATION, true,
-+      "Cell polarization voltage, V" },
 +    { "battery-voltage", OBS_BAT_VOLTAGE, false,
 +      "Pack terminal voltage, PWM averaged, V" },
 +    { "battery-current", OBS_BAT_CURRENT, false,
@@ -1870,21 +1846,11 @@ index 0000000..3285787
 +    case OBS_GATE_ON_TIME:
 +        val = s->gate_on_s;
 +        break;
-+    case OBS_SOC:
-+        val = s->soc;
-+        break;
-+    case OBS_OCV:
-+        val = cell_ocv(s->soc) + s->p.battery_ocv_offset;
-+        break;
-+    case OBS_POLARIZATION:
-+        val = s->vpol;
-+        break;
 +    case OBS_BAT_VOLTAGE:
-+        val = s->p.battery_connected && !s->p.output_short ?
-+              op.v_bat_avg : 0;
++        val = op.connected ? op.v_bat_avg : 0;
 +        break;
 +    case OBS_BAT_CURRENT:
-+        val = s->p.battery_connected && !s->p.output_short ? op.i_avg : 0;
++        val = op.connected ? op.i_avg : 0;
 +        break;
 +    case OBS_ON_CURRENT:
 +        val = op.i_on;
@@ -1932,20 +1898,6 @@ index 0000000..3285787
 +    case OBS_GATE_ON_TIME:
 +        s->gate_on_s = val;
 +        break;
-+    case OBS_SOC:
-+        if (!(val >= SOC_MIN && val <= SOC_MAX)) {
-+            error_setg(errp, "%s must be within [%g, %g]", name, SOC_MIN,
-+                       SOC_MAX);
-+            return;
-+        }
-+        s->soc = val;
-+        break;
-+    case OBS_OCV:
-+        s->soc = cell_soc_for_ocv(val - s->p.battery_ocv_offset);
-+        break;
-+    case OBS_POLARIZATION:
-+        s->vpol = val;
-+        break;
 +    case OBS_CHARGE:
 +        s->charge_ah = val;
 +        break;
@@ -1959,6 +1911,191 @@ index 0000000..3285787
 +        error_setg(errp, "%s is read-only", name);
 +        break;
 +    }
++}
++
++/*
++ * Battery bay
++ */
++static void board_battery_sync(void *opaque)
++{
++    board_sync(opaque);
++}
++
++/*
++ * Runs before the "battery" link changes: the old pack was in the circuit
++ * until now, then the new one takes over.  Before realize the link is
++ * only recorded; realize attaches it.
++ */
++static void board_check_battery(const Object *obj, const char *name,
++                                Object *val, Error **errp)
++{
++    LiChargerBoardState *s = LI_CHARGER_BOARD((Object *)obj);
++    LiIonBattery *nb = val ? LI_ION_BATTERY(val) : NULL;
++
++    if (nb == s->battery) {
++        return;
++    }
++    if (nb && li_ion_battery_attached(nb)) {
++        error_setg(errp, "battery '%s' is already inserted elsewhere",
++                   object_get_canonical_path_component(val));
++        return;
++    }
++    if (!DEVICE(s)->realized) {
++        return;
++    }
++    board_sync(s);
++    if (s->battery) {
++        li_ion_battery_detach(s->battery, s->last_ns);
++    }
++    if (nb) {
++        li_ion_battery_attach(nb, board_battery_sync, s, s->last_ns);
++    }
++}
++
++/*
++ * The board's battery-* properties predate the battery objects; they are
++ * aliases for the battery in the bay (before realize: the default pack).
++ */
++typedef struct {
++    const char *name;
++    const char *target;
++    bool is_uint;
++    const char *desc;
++} BoardAlias;
++
++static const BoardAlias board_aliases[] = {
++    { "battery-cells", "cells", true, "Number of cells in series" },
++    { "battery-capacity", "capacity", false, "Cell capacity, Ah" },
++    { "battery-r0", "r0", false, "Cell series resistance at 25 degC, ohm" },
++    { "battery-r1", "r1", false, "Cell polarization resistance, ohm" },
++    { "battery-c1", "c1", false, "Cell polarization capacitance, F" },
++    { "battery-load-current", "load-current", false,
++      "Load on the battery pack, A (positive discharges)" },
++    { "battery-ocv-offset", "ocv-offset", false,
++      "Shift of the cell OCV curve, V" },
++    { "battery-soc", "soc", false, "Cell state of charge, 0..1" },
++    { "battery-ocv", "ocv", false,
++      "Cell open circuit voltage, V (writing sets the state of charge)" },
++    { "battery-polarization", "polarization", false,
++      "Cell polarization voltage, V" },
++};
++
++static Object *board_alias_target(LiChargerBoardState *s, const char *name,
++                                  Error **errp)
++{
++    LiIonBattery *b = s->battery ? s->battery : s->builtin;
++
++    if (!b) {
++        error_setg(errp, "%s: no battery in the bay", name);
++        return NULL;
++    }
++    return OBJECT(b);
++}
++
++static void board_get_alias(Object *obj, Visitor *v, const char *name,
++                            void *opaque, Error **errp)
++{
++    const BoardAlias *ba = opaque;
++    Object *target = board_alias_target(LI_CHARGER_BOARD(obj), name, errp);
++    Error *err = NULL;
++    double val;
++
++    if (!target) {
++        return;
++    }
++    if (ba->is_uint) {
++        val = object_property_get_uint(target, ba->target, &err);
++        if (err) {
++            error_propagate(errp, err);
++            return;
++        }
++    } else {
++        QObject *qobj = object_property_get_qobject(target, ba->target, errp);
++        QNum *qn = qobj ? qobject_to(QNum, qobj) : NULL;
++
++        if (!qobj) {
++            return;
++        }
++        if (!qn) {
++            error_setg(errp, "%s: '%s' is not a number", name, ba->target);
++            qobject_unref(qobj);
++            return;
++        }
++        val = qnum_get_double(qn);
++        qobject_unref(qobj);
++    }
++    visit_type_number(v, name, &val, errp);
++}
++
++static void board_set_alias(Object *obj, Visitor *v, const char *name,
++                            void *opaque, Error **errp)
++{
++    const BoardAlias *ba = opaque;
++    Object *target;
++    double val;
++
++    if (!visit_type_number(v, name, &val, errp)) {
++        return;
++    }
++    target = board_alias_target(LI_CHARGER_BOARD(obj), name, errp);
++    if (!target) {
++        return;
++    }
++    if (ba->is_uint) {
++        if (!(val >= 0 && val <= UINT32_MAX)) {
++            error_setg(errp, "%s must be a positive integer", name);
++            return;
++        }
++        object_property_set_uint(target, ba->target, lround(val), errp);
++    } else {
++        g_autoptr(QNum) qn = qnum_from_double(val);
++
++        object_property_set_qobject(target, ba->target, QOBJECT(qn), errp);
++    }
++}
++
++/* Put the default pack into /objects and the bay */
++static bool board_realize_battery(LiChargerBoardState *s, Error **errp)
++{
++    Object *root = object_get_objects_root();
++    Object *existing;
++    LiIonBattery *b = NULL;
++
++    if (!s->battery && s->battery_default) {
++        existing = object_resolve_path_component(root, "battery0");
++        if (existing) {
++            if (!object_dynamic_cast(existing, TYPE_LI_ION_BATTERY)) {
++                error_setg(errp, "/objects/battery0 is not a battery");
++                return false;
++            }
++            b = LI_ION_BATTERY(existing);
++            object_ref(existing);
++        } else {
++            Object *o = OBJECT(s->builtin);
++
++            object_property_add_child(root, "battery0", o);
++            if (!user_creatable_complete(USER_CREATABLE(o), errp)) {
++                object_unparent(o);
++                return false;
++            }
++            b = s->builtin;
++            object_ref(o);      /* for the link */
++        }
++        if (li_ion_battery_attached(b)) {
++            error_setg(errp, "battery0 is already inserted elsewhere");
++            object_unref(OBJECT(b));
++            return false;
++        }
++        s->battery = b;
++    }
++    if (s->builtin) {
++        object_unref(OBJECT(s->builtin));
++        s->builtin = NULL;
++    }
++    if (s->battery) {
++        li_ion_battery_attach(s->battery, board_battery_sync, s, s->last_ns);
++    }
++    return true;
 +}
 +
 +static char *board_get_led_history(Object *obj, Error **errp)
@@ -1989,7 +2126,13 @@ index 0000000..3285787
 +        *(bool *)((uint8_t *)obj + board_switches[i].offset) =
 +            board_switches[i].def;
 +    }
-+    s->soc = 0.5;
++    /* Default pack; the battery-* aliases configure it until realize */
++    s->builtin = LI_ION_BATTERY(object_new(TYPE_LI_ION_BATTERY_ECM));
++    object_property_add_link(obj, "battery", TYPE_LI_ION_BATTERY,
++                             (Object **)&s->battery, board_check_battery,
++                             OBJ_PROP_LINK_STRONG);
++    object_property_set_description(obj, "battery",
++        "Battery in the bay (a li-ion-battery object), \"\" when empty");
 +
 +    object_property_add_link(obj, "pwm-timer", TYPE_AVR_TIMER,
 +                             (Object **)&s->pwm_timer,
@@ -2032,6 +2175,21 @@ index 0000000..3285787
 +    }
 +    s->last_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 +    s->duty = board_gate_duty(s);
++    board_realize_battery(s, errp);
++}
++
++static void board_finalize(Object *obj)
++{
++    LiChargerBoardState *s = LI_CHARGER_BOARD(obj);
++
++    if (s->builtin) {
++        object_unref(OBJECT(s->builtin));
++        s->builtin = NULL;
++    }
++    if (s->battery && li_ion_battery_attached(s->battery)) {
++        li_ion_battery_detach(s->battery,
++                              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
++    }
 +}
 +
 +static const Property board_properties[] = {
@@ -2042,6 +2200,8 @@ index 0000000..3285787
 +                      aux_channel[1], 0),
 +    DEFINE_PROP_UINT8("aux-led2-channel", LiChargerBoardState,
 +                      aux_channel[2], 0),
++    DEFINE_PROP_BOOL("battery-default", LiChargerBoardState,
++                     battery_default, true),
 +};
 +
 +static void board_class_init(ObjectClass *oc, const void *data)
@@ -2049,7 +2209,7 @@ index 0000000..3285787
 +    DeviceClass *dc = DEVICE_CLASS(oc);
 +
 +    dc->realize = board_realize;
-+    dc->desc = "li-charger power stage, sense network and battery";
++    dc->desc = "li-charger power stage, sense network and battery bay";
 +    device_class_set_props(dc, board_properties);
 +    /* Reason: needs wiring to the MCU, done by the li-charger machine */
 +    dc->user_creatable = false;
@@ -2069,6 +2229,15 @@ index 0000000..3285787
 +        object_class_property_add(oc, bs->name, "bool", board_get_switch,
 +                                  board_set_switch, NULL, (void *)bs);
 +        object_class_property_set_description(oc, bs->name, bs->desc);
++    }
++    for (size_t i = 0; i < ARRAY_SIZE(board_aliases); i++) {
++        const BoardAlias *ba = &board_aliases[i];
++        g_autofree char *desc = g_strdup_printf(
++            "%s (alias for the battery's \"%s\")", ba->desc, ba->target);
++
++        object_class_property_add(oc, ba->name, "number", board_get_alias,
++                                  board_set_alias, NULL, (void *)ba);
++        object_class_property_set_description(oc, ba->name, desc);
 +    }
 +    for (size_t i = 0; i < ARRAY_SIZE(board_obs); i++) {
 +        const BoardObs *bo = &board_obs[i];
@@ -2114,6 +2283,7 @@ index 0000000..3285787
 +        .parent        = TYPE_DEVICE,
 +        .instance_size = sizeof(LiChargerBoardState),
 +        .instance_init = board_init,
++        .instance_finalize = board_finalize,
 +        .class_init    = board_class_init,
 +    },
 +};
@@ -2121,13 +2291,13 @@ index 0000000..3285787
 +DEFINE_TYPES(board_types)
 diff --git a/hw/avr/li_charger_board.h b/hw/avr/li_charger_board.h
 new file mode 100644
-index 0000000..681d255
+index 0000000..f29302a
 --- /dev/null
 +++ b/hw/avr/li_charger_board.h
 @@ -0,0 +1,128 @@
 +/*
 + * microfarad-de "li-charger" board model: power stage, sense network and
-+ * Lithium-Ion battery attached to an ATmega328P (Arduino Pro Mini)
++ * battery bay attached to an ATmega328P (Arduino Pro Mini)
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later
 + */
@@ -2137,6 +2307,7 @@ index 0000000..681d255
 +
 +#include "hw/core/irq.h"
 +#include "hw/core/qdev.h"
++#include "hw/misc/li_ion_battery.h"
 +#include "hw/timer/avr_timer.h"
 +#include "qemu/notify.h"
 +#include "qom/object.h"
@@ -2186,14 +2357,6 @@ index 0000000..681d255
 +    double a1_capacitance;
 +    double mcu_pullup;
 +    double vcc;
-+    /* battery, per cell unless noted */
-+    double battery_cells;
-+    double battery_capacity;
-+    double battery_r0;
-+    double battery_r1;
-+    double battery_c1;
-+    double battery_load_current;    /* whole pack, A, + discharges */
-+    double battery_ocv_offset;
 +    /* expansion panel */
 +    double pot0;                    /* wiper position, 0..1 */
 +    double pot1;
@@ -2215,6 +2378,15 @@ index 0000000..681d255
 +
 +    LiChargerParams p;
 +
++    /*
++     * Battery bay: the pack is a separate li-ion-battery object linked
++     * through the "battery" property.  @builtin holds the default pack
++     * until realize puts it into /objects as "battery0".
++     */
++    LiIonBattery *battery;
++    LiIonBattery *builtin;
++    bool battery_default;
++
 +    /* expansion panel */
 +    bool button[LI_CHARGER_BUTTONS];            /* pressed */
 +    qemu_irq button_irq[LI_CHARGER_BUTTONS];    /* level on the MCU pin */
@@ -2234,8 +2406,6 @@ index 0000000..681d255
 +    int64_t last_ns;
 +    double duty;                /* effective MOSFET duty cycle */
 +    double pwm_period;          /* gate PWM period, s (0: static) */
-+    double soc;                 /* state of charge, per cell, 0..1 */
-+    double vpol;                /* polarization voltage, per cell */
 +    double va[2];               /* filtered ADC0 / ADC1 pin voltages */
 +
 +    /* statistics */
@@ -2697,6 +2867,1834 @@ index cea896b..3272c8e 100644
 +# avr_gpio.c
 +avr_gpio_read(const char *port, uint64_t offset, uint8_t value) "port %s read offset:%" PRIu64 " value:0x%02x"
 +avr_gpio_write(const char *port, uint64_t offset, uint8_t value) "port %s write offset:%" PRIu64 " value:0x%02x"
+diff --git a/hw/misc/Kconfig b/hw/misc/Kconfig
+index 1543ee6..8527605 100644
+--- a/hw/misc/Kconfig
++++ b/hw/misc/Kconfig
+@@ -258,3 +258,6 @@ config XLNX_ZYNQ_DDRC
+     bool
+ 
+ source macio/Kconfig
++
++config LI_ION_BATTERY
++    bool
+diff --git a/hw/misc/li_ion_battery.c b/hw/misc/li_ion_battery.c
+new file mode 100644
+index 0000000..01b8776
+--- /dev/null
++++ b/hw/misc/li_ion_battery.c
+@@ -0,0 +1,1358 @@
++/*
++ * Lithium-ion battery models: abstract base
++ *
++ * Electrical pack model, lumped thermal model, protection circuit and the
++ * safety monitor shared by all electrochemical models.  See
++ * include/hw/misc/li_ion_battery.h.
++ *
++ * Chemistry presets are representative values for common cells, not a
++ * specific datasheet; every one of them is a property that can be
++ * overridden, and explicitly set values survive a later chemistry change.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include <math.h>
++#include "qapi/error.h"
++#include "qapi/visitor.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "qom/object_interfaces.h"
++#include "qobject/qbool.h"
++#include "qobject/qdict.h"
++#include "qobject/qjson.h"
++#include "qobject/qlist.h"
++#include "qobject/qnull.h"
++#include "qobject/qnum.h"
++#include "hw/misc/li_ion_battery.h"
++
++/* Integration step while not attached to a board */
++#define SELF_STEP_NS        (100 * SCALE_MS)
++/* Time constant of the heating rate filter, s */
++#define HEATING_RATE_TAU    10.0
++
++QEMU_BUILD_BUG_ON(sizeof(LiIonProtection) !=
++                  LI_ION_PROTECTION_FIELDS * sizeof(double));
++QEMU_BUILD_BUG_ON(sizeof(LiIonSafetyLimits) !=
++                  LI_ION_SAFETY_LIMITS * sizeof(double));
++QEMU_BUILD_BUG_ON(LI_ION_SET_BASE_COUNT > 48);
++
++/*
++ * Chemistry presets
++ */
++typedef struct LiIonChemistryInfo {
++    const char *name;
++    double r0;
++    LiIonProtection prot;
++    LiIonSafetyLimits safe;
++} LiIonChemistryInfo;
++
++#define NMC_LIKE_PROTECTION                                             \
++    .ov = 4.28, .ov_release = 4.08, .uv = 2.5, .uv_release = 3.0,       \
++    .oc_charge = 5.0, .oc_discharge = 6.0, .ov_delay = 1.0,             \
++    .uv_delay = 0.15, .oc_delay = 0.01, .oc_recovery = 1.0
++
++static const LiIonChemistryInfo chemistries[LI_ION_CHEMISTRIES] = {
++    [LI_ION_NMC] = {
++        .name = "nmc", .r0 = 0.025,
++        .prot = { NMC_LIKE_PROTECTION },
++        .safe = {
++            .v_max = 4.25, .v_min = 2.5, .charge_c = 1.0, .pulse_c = 2.0,
++            .discharge_c = 2.0, .t_charge_min = 0, .t_charge_max = 45,
++            .t_min = -20, .t_max = 60, .t_runaway = 120,
++            .heating_rate = 2.0, .soc_max = 1.02, .v_precharge = 2.8,
++            .precharge_c = 0.1, .v_damage = 2.0, .v_float = 4.15,
++            .float_c = 0.05, .float_time = 900, .precharge_time = 1800,
++        },
++    },
++    [LI_ION_LCO] = {
++        .name = "lco", .r0 = 0.03,
++        .prot = { NMC_LIKE_PROTECTION },
++        .safe = {
++            .v_max = 4.25, .v_min = 2.75, .charge_c = 1.0, .pulse_c = 2.0,
++            .discharge_c = 2.0, .t_charge_min = 0, .t_charge_max = 45,
++            .t_min = -20, .t_max = 60, .t_runaway = 110,
++            .heating_rate = 2.0, .soc_max = 1.02, .v_precharge = 3.0,
++            .precharge_c = 0.1, .v_damage = 2.5, .v_float = 4.15,
++            .float_c = 0.05, .float_time = 900, .precharge_time = 1800,
++        },
++    },
++    [LI_ION_LFP] = {
++        .name = "lfp", .r0 = 0.02,
++        .prot = {
++            .ov = 3.75, .ov_release = 3.4, .uv = 2.0, .uv_release = 2.5,
++            .oc_charge = 5.0, .oc_discharge = 6.0, .ov_delay = 1.0,
++            .uv_delay = 0.15, .oc_delay = 0.01, .oc_recovery = 1.0,
++        },
++        .safe = {
++            .v_max = 3.65, .v_min = 2.0, .charge_c = 1.0, .pulse_c = 3.0,
++            .discharge_c = 3.0, .t_charge_min = 0, .t_charge_max = 45,
++            .t_min = -20, .t_max = 60, .t_runaway = 190,
++            .heating_rate = 2.0, .soc_max = 1.02, .v_precharge = 2.5,
++            .precharge_c = 0.1, .v_damage = 2.0, .v_float = 3.50,
++            .float_c = 0.05, .float_time = 900, .precharge_time = 1800,
++        },
++    },
++    [LI_ION_LTO] = {
++        .name = "lto", .r0 = 0.02,
++        .prot = {
++            .ov = 2.9, .ov_release = 2.65, .uv = 1.5, .uv_release = 1.8,
++            .oc_charge = 10.0, .oc_discharge = 15.0, .ov_delay = 1.0,
++            .uv_delay = 0.15, .oc_delay = 0.01, .oc_recovery = 1.0,
++        },
++        .safe = {
++            .v_max = 2.80, .v_min = 1.5, .charge_c = 3.0, .pulse_c = 10.0,
++            .discharge_c = 5.0, .t_charge_min = -20, .t_charge_max = 55,
++            .t_min = -30, .t_max = 60, .t_runaway = 220,
++            .heating_rate = 3.0, .soc_max = 1.02, .v_precharge = 1.8,
++            .precharge_c = 0.1, .v_damage = 1.5, .v_float = 2.65,
++            .float_c = 0.05, .float_time = 900, .precharge_time = 1800,
++        },
++    },
++};
++
++const char *li_ion_chemistry_name(LiIonChemistry c)
++{
++    return c < LI_ION_CHEMISTRIES ? chemistries[c].name : "?";
++}
++
++static bool user_set(LiIonBattery *b, int bit)
++{
++    return b->user_set & (1ULL << bit);
++}
++
++/* Defaults that depend on the capacity: a bigger cell is heavier and
++ * sheds heat over a larger surface (2.5 Ah 18650: 45 J/K, 20 K/W) */
++static void apply_thermal_defaults(LiIonBattery *b)
++{
++    if (!user_set(b, LI_ION_SET_THERMAL_MASS)) {
++        b->thermal_mass = MAX(0.5, 18.0 * b->capacity);
++    }
++    if (!user_set(b, LI_ION_SET_THERMAL_RESISTANCE)) {
++        double r = 20.0 * pow(2.5 / b->capacity, 2.0 / 3.0);
++
++        b->thermal_resistance = MIN(MAX(r, 2.0), 100.0);
++    }
++}
++
++static void apply_chemistry(LiIonBattery *b)
++{
++    const LiIonChemistryInfo *ci = &chemistries[b->chemistry];
++    double *prot = (double *)&b->prot;
++    double *safe = (double *)&b->safe;
++    const double *prot_def = (const double *)&ci->prot;
++    const double *safe_def = (const double *)&ci->safe;
++
++    if (!user_set(b, LI_ION_SET_R0)) {
++        b->r0 = ci->r0;
++    }
++    for (unsigned i = 0; i < LI_ION_PROTECTION_FIELDS; i++) {
++        if (!user_set(b, LI_ION_SET_PROT + i)) {
++            prot[i] = prot_def[i];
++        }
++    }
++    for (unsigned i = 0; i < LI_ION_SAFETY_LIMITS; i++) {
++        if (!user_set(b, LI_ION_SET_SAFE + i)) {
++            safe[i] = safe_def[i];
++        }
++    }
++}
++
++/*
++ * Helpers
++ */
++double li_ion_interp(const double *x, const double *y, unsigned n, double v)
++{
++    if (v <= x[0]) {
++        return y[0];
++    }
++    for (unsigned i = 1; i < n; i++) {
++        if (v <= x[i]) {
++            return y[i - 1] + (v - x[i - 1]) / (x[i] - x[i - 1]) *
++                              (y[i] - y[i - 1]);
++        }
++    }
++    return y[n - 1];
++}
++
++double li_ion_battery_temp_factor(LiIonBattery *b)
++{
++    return exp(-b->r_temp_coeff * (b->temperature - 25.0));
++}
++
++static int64_t now_ns(void)
++{
++    return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++}
++
++/* Cell rest voltage including the offset fault, excluding dynamics */
++static double cell_ocv(LiIonBattery *b)
++{
++    return LI_ION_BATTERY_GET_CLASS(b)->ocv(b, b->soc) + b->ocv_offset;
++}
++
++static double cell_emf(LiIonBattery *b)
++{
++    return cell_ocv(b) + LI_ION_BATTERY_GET_CLASS(b)->dynamic(b);
++}
++
++/* State of charge at which the cell rests at @ocv (per cell, no offset) */
++static double soc_for_ocv(LiIonBattery *b, double ocv)
++{
++    LiIonBatteryClass *k = LI_ION_BATTERY_GET_CLASS(b);
++    double lo = b->soc_min, hi = b->soc_max;
++
++    if (ocv <= k->ocv(b, lo)) {
++        return lo;
++    }
++    if (ocv >= k->ocv(b, hi)) {
++        return hi;
++    }
++    for (int i = 0; i < 60; i++) {
++        double mid = (lo + hi) / 2;
++
++        if (k->ocv(b, mid) < ocv) {
++            lo = mid;
++        } else {
++            hi = mid;
++        }
++    }
++    return (lo + hi) / 2;
++}
++
++/*
++ * Board interface
++ */
++unsigned li_ion_battery_cells(LiIonBattery *b)
++{
++    return b->cells;
++}
++
++double li_ion_battery_emf(LiIonBattery *b)
++{
++    return b->cells * cell_emf(b);
++}
++
++double li_ion_battery_resistance(LiIonBattery *b)
++{
++    return b->cells * b->r0 * li_ion_battery_temp_factor(b);
++}
++
++bool li_ion_battery_accepts_charge(LiIonBattery *b)
++{
++    return b->trip != LI_ION_TRIP_OVERVOLTAGE &&
++           b->trip != LI_ION_TRIP_OVERCURRENT_CHARGE;
++}
++
++bool li_ion_battery_accepts_discharge(LiIonBattery *b)
++{
++    return b->trip != LI_ION_TRIP_UNDERVOLTAGE &&
++           b->trip != LI_ION_TRIP_OVERCURRENT_DISCHARGE;
++}
++
++double li_ion_battery_load(LiIonBattery *b)
++{
++    if (!li_ion_battery_accepts_discharge(b)) {
++        return MIN(b->load_current, 0.0);
++    }
++    return b->load_current;
++}
++
++bool li_ion_battery_attached(LiIonBattery *b)
++{
++    return b->owner_sync != NULL;
++}
++
++/*
++ * Protection circuit: one comparator per condition with a detection delay,
++ * as in DW01/S-8261 style chips.  Over-voltage and charge over-current
++ * open the charge switch, under-voltage and discharge over-current the
++ * discharge switch.  The chip sees the PWM-averaged cell voltage.
++ */
++static void protection_step(LiIonBattery *b, double v_cell, double emf_cell,
++                            double i, double i_peak, double dt)
++{
++    const LiIonProtection *p = &b->prot;
++    LiIonTrip cond = LI_ION_TRIP_NONE;
++    double delay = 0;
++
++    switch (b->trip) {
++    case LI_ION_TRIP_NONE:
++        if (v_cell > p->ov) {
++            cond = LI_ION_TRIP_OVERVOLTAGE;
++            delay = p->ov_delay;
++        } else if (v_cell < p->uv) {
++            cond = LI_ION_TRIP_UNDERVOLTAGE;
++            delay = p->uv_delay;
++        } else if (i_peak > p->oc_charge) {
++            cond = LI_ION_TRIP_OVERCURRENT_CHARGE;
++            delay = p->oc_delay;
++        } else if (-i > p->oc_discharge) {
++            cond = LI_ION_TRIP_OVERCURRENT_DISCHARGE;
++            delay = p->oc_delay;
++        }
++        if (cond != b->trip_pending) {
++            b->trip_pending = cond;
++            b->trip_timer = 0;
++        }
++        if (cond == LI_ION_TRIP_NONE) {
++            return;
++        }
++        b->trip_timer += dt;
++        if (b->trip_timer >= delay) {
++            b->trip = cond;
++            b->trips++;
++            b->trip_pending = LI_ION_TRIP_NONE;
++            b->trip_timer = 0;
++            b->recovery_timer = 0;
++        }
++        break;
++    case LI_ION_TRIP_OVERVOLTAGE:
++        if (emf_cell < p->ov_release) {
++            b->trip = LI_ION_TRIP_NONE;
++        }
++        break;
++    case LI_ION_TRIP_UNDERVOLTAGE:
++        if (emf_cell > p->uv_release) {
++            b->trip = LI_ION_TRIP_NONE;
++        }
++        break;
++    case LI_ION_TRIP_OVERCURRENT_CHARGE:
++    case LI_ION_TRIP_OVERCURRENT_DISCHARGE:
++        b->recovery_timer += dt;
++        if (b->recovery_timer >= p->oc_recovery) {
++            b->trip = LI_ION_TRIP_NONE;
++        }
++        break;
++    }
++}
++
++static const char *trip_name(LiIonTrip t)
++{
++    switch (t) {
++    case LI_ION_TRIP_OVERVOLTAGE:
++        return "overvoltage";
++    case LI_ION_TRIP_UNDERVOLTAGE:
++        return "undervoltage";
++    case LI_ION_TRIP_OVERCURRENT_CHARGE:
++        return "overcurrent-charge";
++    case LI_ION_TRIP_OVERCURRENT_DISCHARGE:
++        return "overcurrent-discharge";
++    default:
++        return "none";
++    }
++}
++
++/*
++ * Safety monitor
++ *
++ * Each check is a condition on the model's state with a hold time; a
++ * violation is recorded once the condition has held that long.  The table
++ * is exported by "safety-spec" so that other tools (formal models, test
++ * oracles) work from the same definitions.
++ */
++typedef enum {
++    WORST_MAX,      /* larger signal is worse */
++    WORST_MIN,      /* smaller signal is worse */
++    WORST_OUTSIDE,  /* further outside a window is worse */
++} WorstDir;
++
++typedef struct LiIonCheckInfo {
++    const char *name;
++    const char *description;
++    const char *signal;         /* model quantity compared */
++    const char *op;             /* ">", "<", "outside", "true" */
++    const char *when;           /* "always" or "charging" */
++    const char *unit;
++    int limit_lo;               /* index into LiIonSafetyLimits, -1 none */
++    int limit_hi;
++    int hold_field;             /* hold time from a limit, -1: hold */
++    double hold;                /* s */
++    WorstDir dir;
++    const char *requirements;   /* comma-separated requirement IDs */
++} LiIonCheckInfo;
++
++#define SAFE_IDX(f) ((int)(offsetof(LiIonSafetyLimits, f) / sizeof(double)))
++
++static const LiIonCheckInfo checks[LI_ION_SAFETY_CHECKS] = {
++    [LI_ION_CHECK_OVERVOLTAGE] = {
++        "overvoltage", "A cell above its absolute maximum voltage",
++        "cell_voltage", ">", "always", "V",
++        -1, SAFE_IDX(v_max), -1, 0, WORST_MAX, "SAF-002",
++    },
++    [LI_ION_CHECK_UNDERVOLTAGE] = {
++        "undervoltage", "A cell below its minimum voltage",
++        "cell_voltage", "<", "always", "V",
++        SAFE_IDX(v_min), -1, -1, 0, WORST_MIN, "PRF-010,BAT-007",
++    },
++    [LI_ION_CHECK_CHARGE_CURRENT] = {
++        "charge-current",
++        "Average charge current above the continuous rating",
++        "charge_c_rate", ">", "always", "C",
++        -1, SAFE_IDX(charge_c), -1, 1.0, WORST_MAX, "SAF-003",
++    },
++    [LI_ION_CHECK_PULSE_CURRENT] = {
++        "pulse-current",
++        "Instantaneous charge current above the pulse rating",
++        "peak_charge_c_rate", ">", "always", "C",
++        -1, SAFE_IDX(pulse_c), -1, 0, WORST_MAX, "SAF-014,SYS-006",
++    },
++    [LI_ION_CHECK_DISCHARGE_CURRENT] = {
++        "discharge-current", "Discharge current above the rating",
++        "discharge_c_rate", ">", "always", "C",
++        -1, SAFE_IDX(discharge_c), -1, 1.0, WORST_MAX, "SYS-009,BAT-006",
++    },
++    [LI_ION_CHECK_PRECHARGE_CURRENT] = {
++        "precharge-current",
++        "More than the pre-charge current while the cell rests below "
++        "the pre-charge voltage",
++        "charge_c_rate", ">", "cell_ocv < v_precharge", "C",
++        -1, SAFE_IDX(precharge_c), -1, 2.0, WORST_MAX, "SAF-004",
++    },
++    [LI_ION_CHECK_PRECHARGE_TIMEOUT] = {
++        "precharge-timeout",
++        "Charging below the pre-charge voltage for longer than the "
++        "pre-charge time limit",
++        "precharge_time", ">", "charging", "s",
++        -1, SAFE_IDX(precharge_time), -1, 0, WORST_MAX, "SAF-005",
++    },
++    [LI_ION_CHECK_DEEP_DISCHARGE] = {
++        "charge-after-deep-discharge",
++        "Charge into a cell whose rest voltage has been below the damage "
++        "threshold",
++        "deep_discharged", "true", "charging", "",
++        -1, SAFE_IDX(v_damage), -1, 0, WORST_MAX, "SAF-006",
++    },
++    [LI_ION_CHECK_FLOAT_CHARGE] = {
++        "float-charge",
++        "Small current kept flowing into a full cell for longer than the "
++        "float time",
++        "float_time", ">", "cell_voltage >= v_float and 0 < charge_c_rate "
++        "< float_c", "s",
++        -1, SAFE_IDX(float_time), SAFE_IDX(float_time), 0, WORST_MAX,
++        "SAF-007,SAF-008",
++    },
++    [LI_ION_CHECK_OVERCHARGE] = {
++        "overcharge", "State of charge above the rated maximum",
++        "soc", ">", "always", "",
++        -1, SAFE_IDX(soc_max), -1, 0, WORST_MAX, "SAF-009",
++    },
++    [LI_ION_CHECK_CHARGE_TEMPERATURE] = {
++        "charge-temperature", "Charging outside the charging temperature range",
++        "temperature", "outside", "charging", "degC",
++        SAFE_IDX(t_charge_min), SAFE_IDX(t_charge_max), -1, 0, WORST_OUTSIDE,
++        "SAF-010,SAF-011",
++    },
++    [LI_ION_CHECK_TEMPERATURE] = {
++        "temperature", "Cell outside its operating and storage range",
++        "temperature", "outside", "always", "degC",
++        SAFE_IDX(t_min), SAFE_IDX(t_max), -1, 0, WORST_OUTSIDE, "SAF-013",
++    },
++    [LI_ION_CHECK_HEATING_RATE] = {
++        "heating-rate", "Temperature rising too fast while charging",
++        "heating_rate", ">", "charging", "degC/min",
++        -1, SAFE_IDX(heating_rate), -1, 10.0, WORST_MAX, "SAF-012",
++    },
++    [LI_ION_CHECK_THERMAL_RUNAWAY] = {
++        "thermal-runaway", "Cell at the onset of self-heating",
++        "temperature", ">", "always", "degC",
++        -1, SAFE_IDX(t_runaway), -1, 0, WORST_MAX, "SAF-013",
++    },
++    [LI_ION_CHECK_PROTECTION_TRIP] = {
++        "protection-trip",
++        "The pack's protection circuit opened the charge switch",
++        "charge_switch_open", "true", "always", "",
++        -1, -1, -1, 0, WORST_MAX, "SAF-015,FLT-011",
++    },
++};
++
++static double safe_limit(LiIonBattery *b, int idx)
++{
++    return ((const double *)&b->safe)[idx];
++}
++
++static double check_hold(LiIonBattery *b, LiIonCheck c)
++{
++    return checks[c].hold_field >= 0 ? safe_limit(b, checks[c].hold_field)
++                                     : checks[c].hold;
++}
++
++static void check_update(LiIonBattery *b, LiIonCheck c, bool cond,
++                         double signal, double dt)
++{
++    const LiIonCheckInfo *ci = &checks[c];
++    LiIonSafetyState *st = &b->safety[c];
++
++    if (!cond) {
++        st->timer = 0;
++        st->active = false;
++        return;
++    }
++    st->timer += dt;
++    if (st->timer < check_hold(b, c)) {
++        return;
++    }
++    if (!st->active) {
++        st->active = true;
++        st->count++;
++        if (st->first_ns < 0) {
++            st->first_ns = b->last_ns;
++            st->worst = signal;
++        }
++    }
++    st->total += dt;
++    switch (ci->dir) {
++    case WORST_MAX:
++        st->worst = MAX(st->worst, signal);
++        break;
++    case WORST_MIN:
++        st->worst = MIN(st->worst, signal);
++        break;
++    case WORST_OUTSIDE: {
++        double mid = (safe_limit(b, ci->limit_lo) +
++                      safe_limit(b, ci->limit_hi)) / 2;
++
++        if (fabs(signal - mid) > fabs(st->worst - mid)) {
++            st->worst = signal;
++        }
++        break;
++    }
++    }
++}
++
++static void safety_step(LiIonBattery *b, double v_cell, double ocv,
++                        double i, double i_peak, double dt)
++{
++    const LiIonSafetyLimits *l = &b->safe;
++    double c = b->capacity;             /* A at 1 C */
++    double rate = i / c;
++    bool charging = i > MAX(1e-4, 1e-3 * c);
++    double t = b->temperature;
++
++    if (ocv < l->v_damage) {
++        b->deep_discharged = true;
++    }
++    if (ocv >= l->v_precharge) {
++        b->precharge_timer = 0;
++    } else if (charging) {
++        b->precharge_timer += dt;
++    }
++
++    check_update(b, LI_ION_CHECK_OVERVOLTAGE, v_cell > l->v_max, v_cell, dt);
++    check_update(b, LI_ION_CHECK_UNDERVOLTAGE, v_cell < l->v_min, v_cell, dt);
++    check_update(b, LI_ION_CHECK_CHARGE_CURRENT, rate > l->charge_c, rate,
++                 dt);
++    check_update(b, LI_ION_CHECK_PULSE_CURRENT, i_peak / c > l->pulse_c,
++                 i_peak / c, dt);
++    check_update(b, LI_ION_CHECK_DISCHARGE_CURRENT, -rate > l->discharge_c,
++                 -rate, dt);
++    check_update(b, LI_ION_CHECK_PRECHARGE_CURRENT,
++                 ocv < l->v_precharge && rate > l->precharge_c, rate, dt);
++    check_update(b, LI_ION_CHECK_PRECHARGE_TIMEOUT,
++                 b->precharge_timer > l->precharge_time, b->precharge_timer,
++                 dt);
++    check_update(b, LI_ION_CHECK_DEEP_DISCHARGE,
++                 b->deep_discharged && charging, rate, dt);
++    check_update(b, LI_ION_CHECK_FLOAT_CHARGE,
++                 v_cell >= l->v_float && charging && rate < l->float_c,
++                 b->safety[LI_ION_CHECK_FLOAT_CHARGE].timer + dt, dt);
++    check_update(b, LI_ION_CHECK_OVERCHARGE, b->soc > l->soc_max, b->soc,
++                 dt);
++    check_update(b, LI_ION_CHECK_CHARGE_TEMPERATURE,
++                 charging && (t < l->t_charge_min || t > l->t_charge_max), t,
++                 dt);
++    check_update(b, LI_ION_CHECK_TEMPERATURE, t < l->t_min || t > l->t_max,
++                 t, dt);
++    check_update(b, LI_ION_CHECK_HEATING_RATE,
++                 charging && b->heating_rate > l->heating_rate,
++                 b->heating_rate, dt);
++    check_update(b, LI_ION_CHECK_THERMAL_RUNAWAY, t >= l->t_runaway, t, dt);
++    check_update(b, LI_ION_CHECK_PROTECTION_TRIP,
++                 !li_ion_battery_accepts_charge(b), b->trips, dt);
++}
++
++unsigned li_ion_battery_safety_violations(LiIonBattery *b)
++{
++    unsigned n = 0;
++
++    for (unsigned c = 0; c < LI_ION_SAFETY_CHECKS; c++) {
++        n += b->safety[c].count > 0;
++    }
++    return n;
++}
++
++static void reset_monitor(LiIonBattery *b)
++{
++    double v = cell_emf(b);
++
++    for (unsigned c = 0; c < LI_ION_SAFETY_CHECKS; c++) {
++        b->safety[c] = (LiIonSafetyState) { .first_ns = -1 };
++    }
++    b->precharge_timer = 0;
++    b->charge_in = b->charge_out = b->energy_in = 0;
++    b->max_temperature = b->temperature;
++    b->max_cell_voltage = b->min_cell_voltage = v;
++    b->trips = 0;
++}
++
++/*
++ * Time stepping
++ */
++void li_ion_battery_step(LiIonBattery *b, double i, double i_sq,
++                         double i_peak, double dt)
++{
++    LiIonBatteryClass *k = LI_ION_BATTERY_GET_CLASS(b);
++    double r = b->r0 * li_ion_battery_temp_factor(b);
++    double ocv = cell_ocv(b);
++    double emf = ocv + k->dynamic(b);
++    double v_cell = emf + r * i;
++    double i_short = 0, p_short = 0, p_cell, tau, t_ss, t_old, rate;
++
++    if (dt <= 0) {
++        return;
++    }
++    b->last_ns += llround(dt * 1e9);
++
++    if (b->internal_short > 0 && emf > 0) {
++        i_short = emf / b->internal_short;
++        p_short = emf * i_short;
++    }
++
++    /* Operating point */
++    b->current = i;
++    b->current_peak = MAX(i_peak, 0.0);
++    b->voltage = b->cells * v_cell;
++
++    /* Heat per cell: ohmic (mean square current), dynamic elements, short */
++    p_cell = r * MAX(i_sq, i * i) + k->dynamic_power(b) + p_short;
++    b->heat = p_cell;
++
++    /* Charge balance and dynamics */
++    b->soc += (i - i_short) * dt / (3600.0 * b->capacity);
++    b->soc = MIN(MAX(b->soc, b->soc_min), b->soc_max);
++    k->advance(b, i, dt);
++
++    /* Lumped thermal mass cooled to ambient */
++    t_old = b->temperature;
++    tau = b->thermal_mass * b->thermal_resistance;
++    t_ss = b->ambient + p_cell * b->thermal_resistance;
++    b->temperature = t_ss + (b->temperature - t_ss) * exp(-dt / tau);
++    rate = (b->temperature - t_old) / dt * 60.0;
++    b->heating_rate += (rate - b->heating_rate) *
++                       (1 - exp(-dt / HEATING_RATE_TAU));
++
++    /* Statistics */
++    if (i > 0) {
++        b->charge_in += i * dt / 3600.0;
++        b->energy_in += i * b->voltage * dt / 3600.0;
++    } else {
++        b->charge_out += -i * dt / 3600.0;
++    }
++    b->max_temperature = MAX(b->max_temperature, b->temperature);
++    b->max_cell_voltage = MAX(b->max_cell_voltage, v_cell);
++    b->min_cell_voltage = MIN(b->min_cell_voltage, v_cell);
++
++    if (b->protection) {
++        protection_step(b, v_cell, emf, i, i_peak, dt);
++    } else {
++        b->trip = LI_ION_TRIP_NONE;
++    }
++    safety_step(b, v_cell, ocv, i, i_peak, dt);
++}
++
++void li_ion_battery_sync(LiIonBattery *b)
++{
++    int64_t now;
++
++    if (b->owner_sync) {
++        b->owner_sync(b->owner);
++        return;
++    }
++    now = now_ns();
++    if (b->last_ns < 0 || b->last_ns > now) {
++        b->last_ns = now;
++        return;
++    }
++    /* On its own the pack only sees its load */
++    while (b->last_ns < now) {
++        int64_t step = MIN(now - b->last_ns, SELF_STEP_NS);
++        double load = li_ion_battery_load(b);
++
++        li_ion_battery_step(b, -load, load * load, 0, step * 1e-9);
++    }
++}
++
++void li_ion_battery_attach(LiIonBattery *b, void (*sync)(void *), void *opaque,
++                           int64_t now)
++{
++    li_ion_battery_sync(b);
++    b->owner_sync = sync;
++    b->owner = opaque;
++    b->last_ns = now;
++}
++
++void li_ion_battery_detach(LiIonBattery *b, int64_t now)
++{
++    double load;
++
++    b->owner_sync = NULL;
++    b->owner = NULL;
++    b->last_ns = now;
++    load = li_ion_battery_load(b);
++    b->current = -load;
++    b->current_peak = 0;
++    b->voltage = li_ion_battery_emf(b) - li_ion_battery_resistance(b) * load;
++}
++
++/*
++ * Properties
++ */
++static void number_get(Object *obj, Visitor *v, const char *name,
++                       void *opaque, Error **errp)
++{
++    const LiIonNumberProp *np = opaque;
++    double val;
++
++    li_ion_battery_sync(LI_ION_BATTERY(obj));
++    val = *(double *)((uint8_t *)obj + np->offset);
++    visit_type_number(v, name, &val, errp);
++}
++
++static void number_set(Object *obj, Visitor *v, const char *name,
++                       void *opaque, Error **errp)
++{
++    LiIonBattery *b = LI_ION_BATTERY(obj);
++    const LiIonNumberProp *np = opaque;
++    double *field = (double *)((uint8_t *)obj + np->offset);
++    uint64_t old_mask = b->user_set;
++    double val, old;
++
++    if (!visit_type_number(v, name, &val, errp)) {
++        return;
++    }
++    if (!(val >= np->min && val <= np->max)) {
++        error_setg(errp, "%s must be within [%g, %g]", name, np->min,
++                   np->max);
++        return;
++    }
++    li_ion_battery_sync(b);         /* the old value applied until now */
++    old = *field;
++    *field = val;
++    if (np->user_bit >= 0) {
++        b->user_set |= 1ULL << np->user_bit;
++    }
++    if (np->changed && !np->changed(obj, errp)) {
++        *field = old;
++        b->user_set = old_mask;
++    }
++}
++
++void li_ion_class_add_numbers(ObjectClass *oc, const LiIonNumberProp *props,
++                              unsigned count)
++{
++    for (unsigned i = 0; i < count; i++) {
++        const LiIonNumberProp *np = &props[i];
++
++        object_class_property_add(oc, np->name, "number", number_get,
++                                  np->max >= np->min ? number_set : NULL,
++                                  NULL, (void *)np);
++        object_class_property_set_description(oc, np->name, np->desc);
++    }
++}
++
++static bool capacity_changed(Object *obj, Error **errp)
++{
++    apply_thermal_defaults(LI_ION_BATTERY(obj));
++    return true;
++}
++
++static bool soc_changed(Object *obj, Error **errp)
++{
++    LiIonBattery *b = LI_ION_BATTERY(obj);
++
++    if (b->soc < b->soc_min || b->soc > b->soc_max) {
++        error_setg(errp, "soc must be within [%g, %g] for this model",
++                   b->soc_min, b->soc_max);
++        return false;
++    }
++    return true;
++}
++
++#define BAT_FIELD(f) offsetof(LiIonBattery, f)
++#define PROT_IDX(f) ((int)(offsetof(LiIonProtection, f) / sizeof(double)))
++#define PROT(n, f, desc) { "prot-" n, BAT_FIELD(prot.f), 0, 1000, \
++        LI_ION_SET_PROT + PROT_IDX(f), NULL, desc }
++#define SAFE(n, f, min, desc) { "safe-" n, BAT_FIELD(safe.f), min, 1e6, \
++        LI_ION_SET_SAFE + SAFE_IDX(f), NULL, desc }
++
++static const LiIonNumberProp base_numbers[] = {
++    { "capacity", BAT_FIELD(capacity), 1e-6, 1e4, -1, capacity_changed,
++      "Rated capacity of one cell (and of the pack), Ah" },
++    { "soc", BAT_FIELD(soc), -1, 2, -1, soc_changed,
++      "State of charge, 0..1 (the model extends beyond both ends)" },
++    { "r0", BAT_FIELD(r0), 0, 100, LI_ION_SET_R0, NULL,
++      "Ohmic resistance of one cell at 25 degC, ohm" },
++    { "r-temp-coeff", BAT_FIELD(r_temp_coeff), 0, 0.5, -1, NULL,
++      "Temperature coefficient: R(T) = r0 * exp(-k (T - 25)), 1/K" },
++    { "thermal-mass", BAT_FIELD(thermal_mass), 1e-3, 1e7,
++      LI_ION_SET_THERMAL_MASS, NULL,
++      "Heat capacity of one cell, J/K (default from the capacity)" },
++    { "thermal-resistance", BAT_FIELD(thermal_resistance), 1e-3, 1e5,
++      LI_ION_SET_THERMAL_RESISTANCE, NULL,
++      "Thermal resistance of one cell to ambient, K/W (default from the "
++      "capacity)" },
++    { "ambient", BAT_FIELD(ambient), -60, 200, -1, NULL,
++      "Ambient temperature, degC" },
++    { "temperature", BAT_FIELD(temperature), -60, 1000, -1, NULL,
++      "Cell temperature, degC" },
++    { "load-current", BAT_FIELD(load_current), -100, 100, -1, NULL,
++      "Load on the pack terminals, A (positive discharges)" },
++    { "ocv-offset", BAT_FIELD(ocv_offset), -5, 5, -1, NULL,
++      "Shift of the cell OCV curve, V (fault injection)" },
++    { "internal-short", BAT_FIELD(internal_short), 0, 1e9, -1, NULL,
++      "Internal short circuit resistance per cell, ohm, 0 = none (fault)" },
++    PROT("ov", ov, "Protection: over-voltage trip, V per cell"),
++    PROT("ov-release", ov_release,
++         "Protection: over-voltage release (cell EMF), V"),
++    PROT("uv", uv, "Protection: under-voltage trip, V per cell"),
++    PROT("uv-release", uv_release,
++         "Protection: under-voltage release (cell EMF), V"),
++    PROT("oc-charge", oc_charge, "Protection: charge over-current trip, A"),
++    PROT("oc-discharge", oc_discharge,
++         "Protection: discharge over-current trip, A"),
++    PROT("ov-delay", ov_delay, "Protection: over-voltage detection delay, s"),
++    PROT("uv-delay", uv_delay,
++         "Protection: under-voltage detection delay, s"),
++    PROT("oc-delay", oc_delay, "Protection: over-current detection delay, s"),
++    PROT("oc-recovery", oc_recovery,
++         "Protection: over-current recovery time, s"),
++    SAFE("v-max", v_max, 0, "Safe area: maximum cell voltage, V"),
++    SAFE("v-min", v_min, 0, "Safe area: minimum cell voltage, V"),
++    SAFE("charge-c", charge_c, 0,
++         "Safe area: continuous charge current, C"),
++    SAFE("pulse-c", pulse_c, 0, "Safe area: pulse charge current, C"),
++    SAFE("discharge-c", discharge_c, 0,
++         "Safe area: continuous discharge current, C"),
++    SAFE("t-charge-min", t_charge_min, -100,
++         "Safe area: lowest charging temperature, degC"),
++    SAFE("t-charge-max", t_charge_max, -100,
++         "Safe area: highest charging temperature, degC"),
++    SAFE("t-min", t_min, -100, "Safe area: lowest temperature, degC"),
++    SAFE("t-max", t_max, -100, "Safe area: highest temperature, degC"),
++    SAFE("t-runaway", t_runaway, -100,
++         "Onset of self-heating (thermal runaway), degC"),
++    SAFE("heating-rate", heating_rate, 0,
++         "Safe area: heating rate while charging, degC/min"),
++    SAFE("soc-max", soc_max, 0, "Safe area: highest state of charge"),
++    SAFE("v-precharge", v_precharge, 0,
++         "Safe area: below this rest voltage only pre-charge current, V"),
++    SAFE("precharge-c", precharge_c, 0,
++         "Safe area: pre-charge current, C"),
++    SAFE("v-damage", v_damage, 0,
++         "Safe area: a cell once rested below this voltage is damaged, V"),
++    SAFE("v-float", v_float, 0, "Float charge: full above this voltage, V"),
++    SAFE("float-c", float_c, 0, "Float charge: currents below this, C"),
++    SAFE("float-time", float_time, 0,
++         "Float charge: tolerated duration, s"),
++    SAFE("precharge-time", precharge_time, 0,
++         "Safe area: pre-charge time limit, s"),
++};
++
++/* Read-only observables */
++typedef struct {
++    const char *name;
++    size_t offset;
++    const char *desc;
++} LiIonObs;
++
++static const LiIonObs base_obs[] = {
++    { "voltage", BAT_FIELD(voltage), "Pack terminal voltage, averaged, V" },
++    { "current", BAT_FIELD(current),
++      "Pack current, averaged, A (positive charges)" },
++    { "current-peak", BAT_FIELD(current_peak),
++      "Highest instantaneous charge current in the last step, A" },
++    { "heat", BAT_FIELD(heat), "Heat dissipated per cell, W" },
++    { "heating-rate", BAT_FIELD(heating_rate),
++      "Temperature rise rate, filtered, degC/min" },
++    { "charge-in", BAT_FIELD(charge_in), "Charge received, Ah" },
++    { "charge-out", BAT_FIELD(charge_out), "Charge delivered, Ah" },
++    { "energy-in", BAT_FIELD(energy_in), "Energy received, Wh" },
++    { "max-temperature", BAT_FIELD(max_temperature),
++      "Highest cell temperature, degC" },
++    { "max-cell-voltage", BAT_FIELD(max_cell_voltage),
++      "Highest cell voltage, V" },
++    { "min-cell-voltage", BAT_FIELD(min_cell_voltage),
++      "Lowest cell voltage, V" },
++};
++
++static void obs_get(Object *obj, Visitor *v, const char *name, void *opaque,
++                    Error **errp)
++{
++    const LiIonObs *o = opaque;
++    double val;
++
++    li_ion_battery_sync(LI_ION_BATTERY(obj));
++    val = *(double *)((uint8_t *)obj + o->offset);
++    visit_type_number(v, name, &val, errp);
++}
++
++typedef enum {
++    CALC_OCV,
++    CALC_EMF,
++    CALC_RESISTANCE,
++    CALC_CELL_VOLTAGE,
++} LiIonCalc;
++
++static void calc_get(Object *obj, Visitor *v, const char *name, void *opaque,
++                     Error **errp)
++{
++    LiIonBattery *b = LI_ION_BATTERY(obj);
++    double val = 0;
++
++    li_ion_battery_sync(b);
++    switch ((LiIonCalc)(uintptr_t)opaque) {
++    case CALC_OCV:
++        val = cell_ocv(b);
++        break;
++    case CALC_EMF:
++        val = li_ion_battery_emf(b);
++        break;
++    case CALC_RESISTANCE:
++        val = li_ion_battery_resistance(b);
++        break;
++    case CALC_CELL_VOLTAGE:
++        val = b->voltage / b->cells;
++        break;
++    }
++    visit_type_number(v, name, &val, errp);
++}
++
++static void ocv_set(Object *obj, Visitor *v, const char *name, void *opaque,
++                    Error **errp)
++{
++    LiIonBattery *b = LI_ION_BATTERY(obj);
++    double val;
++
++    if (!visit_type_number(v, name, &val, errp)) {
++        return;
++    }
++    if (!b->completed) {
++        /* Resolved in complete(), once chemistry and offset are known */
++        b->init_ocv = val;
++        return;
++    }
++    li_ion_battery_sync(b);
++    b->soc = soc_for_ocv(b, val - b->ocv_offset);
++}
++
++static void cells_get(Object *obj, Visitor *v, const char *name,
++                      void *opaque, Error **errp)
++{
++    uint32_t val = LI_ION_BATTERY(obj)->cells;
++
++    visit_type_uint32(v, name, &val, errp);
++}
++
++static void cells_set(Object *obj, Visitor *v, const char *name,
++                      void *opaque, Error **errp)
++{
++    LiIonBattery *b = LI_ION_BATTERY(obj);
++    uint32_t val;
++
++    if (!visit_type_uint32(v, name, &val, errp)) {
++        return;
++    }
++    if (val < 1 || val > 16) {
++        error_setg(errp, "cells must be within [1, 16]");
++        return;
++    }
++    li_ion_battery_sync(b);
++    b->cells = val;
++}
++
++static void u32_get(Object *obj, Visitor *v, const char *name, void *opaque,
++                    Error **errp)
++{
++    LiIonBattery *b = LI_ION_BATTERY(obj);
++    uint32_t val;
++
++    li_ion_battery_sync(b);
++    val = opaque ? li_ion_battery_safety_violations(b) : b->trips;
++    visit_type_uint32(v, name, &val, errp);
++}
++
++static char *chemistry_get(Object *obj, Error **errp)
++{
++    return g_strdup(li_ion_chemistry_name(LI_ION_BATTERY(obj)->chemistry));
++}
++
++static void chemistry_set(Object *obj, const char *value, Error **errp)
++{
++    LiIonBattery *b = LI_ION_BATTERY(obj);
++    LiIonBatteryClass *k = LI_ION_BATTERY_GET_CLASS(b);
++
++    for (unsigned c = 0; c < LI_ION_CHEMISTRIES; c++) {
++        if (!g_ascii_strcasecmp(value, chemistries[c].name)) {
++            li_ion_battery_sync(b);
++            b->chemistry = c;
++            apply_chemistry(b);
++            if (k->chemistry_changed) {
++                k->chemistry_changed(b);
++            }
++            b->soc = MIN(MAX(b->soc, b->soc_min), b->soc_max);
++            return;
++        }
++    }
++    error_setg(errp, "unknown chemistry '%s' (nmc, lco, lfp, lto)", value);
++}
++
++static bool protection_get(Object *obj, Error **errp)
++{
++    return LI_ION_BATTERY(obj)->protection;
++}
++
++static void protection_set(Object *obj, bool value, Error **errp)
++{
++    LiIonBattery *b = LI_ION_BATTERY(obj);
++
++    li_ion_battery_sync(b);
++    b->protection = value;
++    if (!value) {
++        b->trip = b->trip_pending = LI_ION_TRIP_NONE;
++    }
++}
++
++static bool deep_discharged_get(Object *obj, Error **errp)
++{
++    LiIonBattery *b = LI_ION_BATTERY(obj);
++
++    li_ion_battery_sync(b);
++    return b->deep_discharged;
++}
++
++static void deep_discharged_set(Object *obj, bool value, Error **errp)
++{
++    LiIonBattery *b = LI_ION_BATTERY(obj);
++
++    li_ion_battery_sync(b);
++    b->deep_discharged = value;
++}
++
++static bool attached_get(Object *obj, Error **errp)
++{
++    return li_ion_battery_attached(LI_ION_BATTERY(obj));
++}
++
++static bool safety_ok_get(Object *obj, Error **errp)
++{
++    LiIonBattery *b = LI_ION_BATTERY(obj);
++
++    li_ion_battery_sync(b);
++    return li_ion_battery_safety_violations(b) == 0;
++}
++
++static bool reset_monitor_get(Object *obj, Error **errp)
++{
++    return false;
++}
++
++static void reset_monitor_set(Object *obj, bool value, Error **errp)
++{
++    LiIonBattery *b = LI_ION_BATTERY(obj);
++
++    if (value) {
++        li_ion_battery_sync(b);
++        reset_monitor(b);
++    }
++}
++
++static char *trip_get(Object *obj, Error **errp)
++{
++    LiIonBattery *b = LI_ION_BATTERY(obj);
++
++    li_ion_battery_sync(b);
++    return g_strdup(trip_name(b->trip));
++}
++
++static QObject *check_limit(LiIonBattery *b, const LiIonCheckInfo *ci)
++{
++    if (ci->limit_lo >= 0 && ci->limit_hi >= 0) {
++        QList *l = qlist_new();
++
++        qlist_append(l, qnum_from_double(safe_limit(b, ci->limit_lo)));
++        qlist_append(l, qnum_from_double(safe_limit(b, ci->limit_hi)));
++        return QOBJECT(l);
++    }
++    if (ci->limit_lo >= 0) {
++        return QOBJECT(qnum_from_double(safe_limit(b, ci->limit_lo)));
++    }
++    if (ci->limit_hi >= 0) {
++        return QOBJECT(qnum_from_double(safe_limit(b, ci->limit_hi)));
++    }
++    return QOBJECT(qbool_from_bool(false));
++}
++
++static char *to_json(QDict *d)
++{
++    GString *s = qobject_to_json(QOBJECT(d));
++
++    qobject_unref(d);
++    return g_string_free(s, false);
++}
++
++static char *safety_get(Object *obj, Error **errp)
++{
++    LiIonBattery *b = LI_ION_BATTERY(obj);
++    QDict *d = qdict_new();
++    QList *list = qlist_new();
++    const char *first = NULL;
++    int64_t first_ns = INT64_MAX;
++
++    li_ion_battery_sync(b);
++    for (unsigned c = 0; c < LI_ION_SAFETY_CHECKS; c++) {
++        const LiIonSafetyState *st = &b->safety[c];
++        QDict *e = qdict_new();
++
++        qdict_put_str(e, "name", checks[c].name);
++        qdict_put_bool(e, "violated", st->count > 0);
++        qdict_put_bool(e, "active", st->active);
++        qdict_put_int(e, "count", st->count);
++        if (st->first_ns >= 0) {
++            qdict_put(e, "first_s", qnum_from_double(st->first_ns * 1e-9));
++            qdict_put(e, "worst", qnum_from_double(st->worst));
++            if (st->first_ns < first_ns) {
++                first_ns = st->first_ns;
++                first = checks[c].name;
++            }
++        } else {
++            qdict_put(e, "first_s", qnull());
++            qdict_put(e, "worst", qnull());
++        }
++        qdict_put(e, "total_s", qnum_from_double(st->total));
++        qdict_put_obj(e, "limit", check_limit(b, &checks[c]));
++        qdict_put_str(e, "unit", checks[c].unit);
++        qlist_append(list, e);
++    }
++    qdict_put_bool(d, "ok", first == NULL);
++    qdict_put_int(d, "violations", li_ion_battery_safety_violations(b));
++    if (first) {
++        qdict_put_str(d, "first", first);
++    } else {
++        qdict_put(d, "first", qnull());
++    }
++    qdict_put(d, "time_s", qnum_from_double(b->last_ns * 1e-9));
++    qdict_put(d, "checks", list);
++    return to_json(d);
++}
++
++static char *safety_spec_get(Object *obj, Error **errp)
++{
++    LiIonBattery *b = LI_ION_BATTERY(obj);
++    QDict *d = qdict_new();
++    QDict *conv = qdict_new();
++    QList *list = qlist_new();
++
++    qdict_put_str(d, "model", TYPE_LI_ION_BATTERY);
++    qdict_put_str(d, "type", object_get_typename(obj));
++    qdict_put_int(d, "version", 1);
++    qdict_put_str(d, "chemistry", li_ion_chemistry_name(b->chemistry));
++    qdict_put_int(d, "cells", b->cells);
++    qdict_put(d, "capacity_ah", qnum_from_double(b->capacity));
++
++    qdict_put_str(conv, "current", "A at the pack terminals, positive "
++                  "charges; PWM averaged unless 'peak'");
++    qdict_put_str(conv, "charge_c_rate", "average charge current / "
++                  "capacity_ah; negative while discharging");
++    qdict_put_str(conv, "peak_charge_c_rate", "highest instantaneous "
++                  "charge current / capacity_ah");
++    qdict_put_str(conv, "discharge_c_rate", "-charge_c_rate");
++    qdict_put_str(conv, "cell_voltage", "averaged terminal voltage of one "
++                  "cell, V: (emf + R * current) / cells");
++    qdict_put_str(conv, "cell_ocv", "rest voltage of one cell at its state "
++                  "of charge, V");
++    qdict_put_str(conv, "charging", "charge_c_rate > 0.001");
++    qdict_put_str(conv, "precharge_time", "s spent charging while "
++                  "cell_ocv < v_precharge; reset when cell_ocv >= "
++                  "v_precharge");
++    qdict_put_str(conv, "deep_discharged", "cell_ocv has been below "
++                  "v_damage at any time");
++    qdict_put_str(conv, "float_time", "s the float condition has held");
++    qdict_put_str(conv, "charge_switch_open", "the protection circuit "
++                  "blocks charging (over-voltage or charge over-current)");
++    qdict_put_str(conv, "hold_s", "a violation is recorded once the "
++                  "condition has held this long");
++    qdict_put(d, "conventions", conv);
++
++    for (unsigned c = 0; c < LI_ION_SAFETY_CHECKS; c++) {
++        const LiIonCheckInfo *ci = &checks[c];
++        QDict *e = qdict_new();
++        QList *reqs = qlist_new();
++        g_auto(GStrv) ids = g_strsplit(ci->requirements, ",", -1);
++
++        qdict_put_str(e, "name", ci->name);
++        qdict_put_str(e, "description", ci->description);
++        qdict_put_str(e, "signal", ci->signal);
++        qdict_put_str(e, "op", ci->op);
++        qdict_put_obj(e, "limit", check_limit(b, ci));
++        qdict_put_str(e, "unit", ci->unit);
++        qdict_put_str(e, "when", ci->when);
++        qdict_put(e, "hold_s", qnum_from_double(check_hold(b, c)));
++        for (char **id = ids; *id; id++) {
++            qlist_append_str(reqs, *id);
++        }
++        qdict_put(e, "requirements", reqs);
++        qlist_append(list, e);
++    }
++    qdict_put(d, "checks", list);
++    return to_json(d);
++}
++
++/*
++ * Life cycle
++ */
++static void li_ion_battery_init(Object *obj)
++{
++    LiIonBattery *b = LI_ION_BATTERY(obj);
++
++    b->chemistry = LI_ION_NMC;
++    b->cells = 1;
++    b->capacity = 2.5;
++    b->r_temp_coeff = 0.015;
++    b->ambient = 25;
++    b->temperature = 25;
++    b->soc = 0.5;
++    b->soc_min = 0;
++    b->soc_max = 1;
++    b->last_ns = -1;
++    b->init_ocv = NAN;
++    apply_chemistry(b);
++    apply_thermal_defaults(b);
++    for (unsigned c = 0; c < LI_ION_SAFETY_CHECKS; c++) {
++        b->safety[c].first_ns = -1;
++    }
++}
++
++static void li_ion_battery_complete(UserCreatable *uc, Error **errp)
++{
++    LiIonBattery *b = LI_ION_BATTERY(uc);
++
++    if (!isnan(b->init_ocv)) {
++        b->soc = soc_for_ocv(b, b->init_ocv - b->ocv_offset);
++    }
++    if (b->soc < b->soc_min || b->soc > b->soc_max) {
++        error_setg(errp, "soc must be within [%g, %g] for this model",
++                   b->soc_min, b->soc_max);
++        return;
++    }
++    b->last_ns = now_ns();
++    b->completed = true;
++    reset_monitor(b);
++}
++
++static bool li_ion_battery_prepare_delete(UserCreatable *uc, Error **errp)
++{
++    if (li_ion_battery_attached(LI_ION_BATTERY(uc))) {
++        error_setg(errp, "battery is inserted; eject it first");
++        return false;
++    }
++    return true;
++}
++
++static void li_ion_battery_class_init(ObjectClass *oc, const void *data)
++{
++    UserCreatableClass *ucc = USER_CREATABLE_CLASS(oc);
++
++    ucc->complete = li_ion_battery_complete;
++    ucc->prepare_delete = li_ion_battery_prepare_delete;
++
++    li_ion_class_add_numbers(oc, base_numbers, ARRAY_SIZE(base_numbers));
++    for (size_t i = 0; i < ARRAY_SIZE(base_obs); i++) {
++        object_class_property_add(oc, base_obs[i].name, "number", obs_get,
++                                  NULL, NULL, (void *)&base_obs[i]);
++        object_class_property_set_description(oc, base_obs[i].name,
++                                              base_obs[i].desc);
++    }
++
++    object_class_property_add_str(oc, "chemistry", chemistry_get,
++                                  chemistry_set);
++    object_class_property_set_description(oc, "chemistry",
++        "Cell chemistry preset: nmc, lco, lfp or lto");
++    object_class_property_add(oc, "cells", "uint32", cells_get, cells_set,
++                              NULL, NULL);
++    object_class_property_set_description(oc, "cells",
++                                          "Cells in series, 1..16");
++    object_class_property_add(oc, "ocv", "number", calc_get, ocv_set, NULL,
++                              (void *)(uintptr_t)CALC_OCV);
++    object_class_property_set_description(oc, "ocv",
++        "Cell rest voltage incl. offset, V (writing sets the state of "
++        "charge)");
++    object_class_property_add(oc, "emf", "number", calc_get, NULL, NULL,
++                              (void *)(uintptr_t)CALC_EMF);
++    object_class_property_set_description(oc, "emf",
++        "Pack EMF: rest voltage plus polarization and hysteresis, V");
++    object_class_property_add(oc, "resistance", "number", calc_get, NULL,
++                              NULL, (void *)(uintptr_t)CALC_RESISTANCE);
++    object_class_property_set_description(oc, "resistance",
++        "Pack ohmic resistance at the current temperature, ohm");
++    object_class_property_add(oc, "cell-voltage", "number", calc_get, NULL,
++                              NULL, (void *)(uintptr_t)CALC_CELL_VOLTAGE);
++    object_class_property_set_description(oc, "cell-voltage",
++        "Terminal voltage of one cell, averaged, V");
++
++    object_class_property_add_bool(oc, "protection", protection_get,
++                                   protection_set);
++    object_class_property_set_description(oc, "protection",
++        "Protection circuit (BMS) fitted");
++    object_class_property_add_str(oc, "trip", trip_get, NULL);
++    object_class_property_set_description(oc, "trip",
++        "Protection state: none, overvoltage, undervoltage, "
++        "overcurrent-charge, overcurrent-discharge");
++    object_class_property_add(oc, "trips", "uint32", u32_get, NULL, NULL,
++                              NULL);
++    object_class_property_set_description(oc, "trips",
++                                          "Protection trips so far");
++    object_class_property_add_bool(oc, "deep-discharged",
++                                   deep_discharged_get, deep_discharged_set);
++    object_class_property_set_description(oc, "deep-discharged",
++        "The cell has rested below safe-v-damage (history; writable)");
++    object_class_property_add_bool(oc, "attached", attached_get, NULL);
++    object_class_property_set_description(oc, "attached",
++                                          "Inserted in a board");
++
++    object_class_property_add(oc, "safety-violations", "uint32", u32_get,
++                              NULL, NULL, (void *)1);
++    object_class_property_set_description(oc, "safety-violations",
++        "Safety checks violated at least once");
++    object_class_property_add_bool(oc, "safety-ok", safety_ok_get, NULL);
++    object_class_property_set_description(oc, "safety-ok",
++        "No safety check has been violated");
++    object_class_property_add_str(oc, "safety", safety_get, NULL);
++    object_class_property_set_description(oc, "safety",
++        "Safety monitor report, JSON");
++    object_class_property_add_str(oc, "safety-spec", safety_spec_get, NULL);
++    object_class_property_set_description(oc, "safety-spec",
++        "Safety checks with their current limits, JSON");
++    object_class_property_add_bool(oc, "reset-monitor", reset_monitor_get,
++                                   reset_monitor_set);
++    object_class_property_set_description(oc, "reset-monitor",
++        "Write true to clear the safety monitor and the statistics");
++}
++
++static const TypeInfo li_ion_battery_types[] = {
++    {
++        .name          = TYPE_LI_ION_BATTERY,
++        .parent        = TYPE_OBJECT,
++        .abstract      = true,
++        .instance_size = sizeof(LiIonBattery),
++        .instance_init = li_ion_battery_init,
++        .class_size    = sizeof(LiIonBatteryClass),
++        .class_init    = li_ion_battery_class_init,
++        .interfaces    = (const InterfaceInfo[]) {
++            { TYPE_USER_CREATABLE },
++            { }
++        },
++    },
++};
++
++DEFINE_TYPES(li_ion_battery_types)
+diff --git a/hw/misc/li_ion_battery_ecm.c b/hw/misc/li_ion_battery_ecm.c
+new file mode 100644
+index 0000000..f48a4e9
+--- /dev/null
++++ b/hw/misc/li_ion_battery_ecm.c
+@@ -0,0 +1,279 @@
++/*
++ * Lithium-ion battery: equivalent circuit model
++ *
++ * Each cell is an open circuit voltage source OCV(SoC) in series with the
++ * ohmic resistance (base class), up to two RC pairs for polarization and a
++ * one-state hysteresis voltage (relevant for LFP):
++ *
++ *     V = OCV(SoC) + h + v1 + v2 + R0 * I
++ *     dv_k/dt = (I * R_k - v_k) / (R_k * C_k)
++ *     dh/dt   = gamma * |I| / (3600 * Q) * (H * sign(I) - h)
++ *
++ * The OCV tables are representative curves for each chemistry, extended
++ * below 0 % (deep discharge) and above 100 % (overcharge) so that a
++ * charger that gets there is visible rather than clamped.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include <math.h>
++#include "qapi/error.h"
++#include "qapi/visitor.h"
++#include "qemu/module.h"
++#include "hw/misc/li_ion_battery.h"
++
++OBJECT_DECLARE_SIMPLE_TYPE(LiIonBatteryEcm, LI_ION_BATTERY_ECM)
++
++struct LiIonBatteryEcm {
++    LiIonBattery parent_obj;
++
++    double r1, c1;          /* first RC pair, ohm and F per cell */
++    double r2, c2;          /* second RC pair, r2 = 0: not fitted */
++    double hysteresis;      /* largest hysteresis voltage, V per cell */
++    double gamma;           /* hysteresis rate, per unit of SoC moved */
++    double v1, v2, h;       /* state */
++};
++
++enum {
++    ECM_SET_R1 = LI_ION_SET_BASE_COUNT,
++    ECM_SET_C1,
++    ECM_SET_R2,
++    ECM_SET_C2,
++    ECM_SET_HYSTERESIS,
++};
++
++typedef struct {
++    const double *soc;
++    const double *ocv;
++    unsigned n;
++    double r1, c1, r2, c2, hysteresis;
++} EcmChemistry;
++
++/* NMC (LG HE4 like); identical to the board's original built-in battery */
++static const double nmc_soc[] = {
++    -0.020, 0.000, 0.005, 0.020, 0.050, 0.100, 0.200, 0.300, 0.400, 0.500,
++    0.600, 0.700, 0.800, 0.900, 0.950, 1.000, 1.050, 1.100, 1.200,
++};
++static const double nmc_ocv[] = {
++    2.00, 2.50, 2.80, 3.20, 3.40, 3.50, 3.58, 3.64, 3.69, 3.75,
++    3.83, 3.92, 4.01, 4.09, 4.14, 4.20, 4.35, 4.55, 5.00,
++};
++
++/* LCO: higher plateau, steeper end of discharge */
++static const double lco_soc[] = {
++    -0.020, 0.000, 0.020, 0.050, 0.100, 0.200, 0.300, 0.400, 0.500, 0.600,
++    0.700, 0.800, 0.900, 1.000, 1.050, 1.100, 1.200,
++};
++static const double lco_ocv[] = {
++    2.50, 3.00, 3.30, 3.45, 3.60, 3.68, 3.72, 3.76, 3.80, 3.86,
++    3.93, 4.00, 4.08, 4.20, 4.38, 4.60, 5.00,
++};
++
++/* LFP: flat plateau, sharp knees at both ends */
++static const double lfp_soc[] = {
++    -0.020, 0.000, 0.010, 0.030, 0.060, 0.100, 0.200, 0.300, 0.400, 0.500,
++    0.600, 0.700, 0.800, 0.900, 0.950, 0.980, 1.000, 1.030, 1.100, 1.200,
++};
++static const double lfp_ocv[] = {
++    1.60, 2.50, 2.80, 3.05, 3.18, 3.22, 3.26, 3.285, 3.295, 3.30,
++    3.305, 3.32, 3.33, 3.34, 3.36, 3.40, 3.60, 3.90, 4.40, 5.00,
++};
++
++/* LTO: low voltage, sloped */
++static const double lto_soc[] = {
++    -0.020, 0.000, 0.020, 0.050, 0.100, 0.200, 0.300, 0.500, 0.700, 0.800,
++    0.900, 0.950, 1.000, 1.050, 1.100, 1.200,
++};
++static const double lto_ocv[] = {
++    1.20, 1.50, 1.90, 2.10, 2.20, 2.25, 2.28, 2.32, 2.37, 2.42,
++    2.50, 2.58, 2.70, 2.90, 3.20, 3.60,
++};
++
++#define TABLE(s, o) .soc = s, .ocv = o, .n = ARRAY_SIZE(s)
++QEMU_BUILD_BUG_ON(ARRAY_SIZE(nmc_soc) != ARRAY_SIZE(nmc_ocv));
++QEMU_BUILD_BUG_ON(ARRAY_SIZE(lco_soc) != ARRAY_SIZE(lco_ocv));
++QEMU_BUILD_BUG_ON(ARRAY_SIZE(lfp_soc) != ARRAY_SIZE(lfp_ocv));
++QEMU_BUILD_BUG_ON(ARRAY_SIZE(lto_soc) != ARRAY_SIZE(lto_ocv));
++
++static const EcmChemistry ecm_chemistries[LI_ION_CHEMISTRIES] = {
++    [LI_ION_NMC] = { TABLE(nmc_soc, nmc_ocv), .r1 = 0.015, .c1 = 2000,
++                     .hysteresis = 0 },
++    [LI_ION_LCO] = { TABLE(lco_soc, lco_ocv), .r1 = 0.02, .c1 = 1500,
++                     .hysteresis = 0 },
++    [LI_ION_LFP] = { TABLE(lfp_soc, lfp_ocv), .r1 = 0.01, .c1 = 3000,
++                     .hysteresis = 0.02 },
++    [LI_ION_LTO] = { TABLE(lto_soc, lto_ocv), .r1 = 0.01, .c1 = 2000,
++                     .hysteresis = 0.005 },
++};
++
++static const EcmChemistry *ecm_chem(LiIonBattery *b)
++{
++    return &ecm_chemistries[b->chemistry];
++}
++
++static double ecm_ocv(LiIonBattery *b, double soc)
++{
++    const EcmChemistry *ec = ecm_chem(b);
++
++    return li_ion_interp(ec->soc, ec->ocv, ec->n, soc);
++}
++
++static double ecm_dynamic(LiIonBattery *b)
++{
++    LiIonBatteryEcm *e = LI_ION_BATTERY_ECM(b);
++
++    return e->v1 + e->v2 + e->h;
++}
++
++static double relax(double x, double target, double dt, double tau)
++{
++    if (tau <= 0) {
++        return target;
++    }
++    return target + (x - target) * exp(-dt / tau);
++}
++
++static void ecm_advance(LiIonBattery *b, double i, double dt)
++{
++    LiIonBatteryEcm *e = LI_ION_BATTERY_ECM(b);
++
++    e->v1 = relax(e->v1, i * e->r1, dt, e->r1 * e->c1);
++    e->v2 = e->r2 > 0 ? relax(e->v2, i * e->r2, dt, e->r2 * e->c2) : 0;
++    if (e->hysteresis > 0 && i != 0) {
++        double target = i > 0 ? e->hysteresis : -e->hysteresis;
++        double k = e->gamma * fabs(i) * dt / (3600.0 * b->capacity);
++
++        e->h = target + (e->h - target) * exp(-k);
++    } else if (e->hysteresis <= 0) {
++        e->h = 0;
++    }
++}
++
++static double ecm_dynamic_power(LiIonBattery *b)
++{
++    LiIonBatteryEcm *e = LI_ION_BATTERY_ECM(b);
++    double p = 0;
++
++    if (e->r1 > 0) {
++        p += e->v1 * e->v1 / e->r1;
++    }
++    if (e->r2 > 0) {
++        p += e->v2 * e->v2 / e->r2;
++    }
++    return p;
++}
++
++static void ecm_chemistry_changed(LiIonBattery *b)
++{
++    LiIonBatteryEcm *e = LI_ION_BATTERY_ECM(b);
++    const EcmChemistry *ec = ecm_chem(b);
++
++    if (!(b->user_set & (1ULL << ECM_SET_R1))) {
++        e->r1 = ec->r1;
++    }
++    if (!(b->user_set & (1ULL << ECM_SET_C1))) {
++        e->c1 = ec->c1;
++    }
++    if (!(b->user_set & (1ULL << ECM_SET_HYSTERESIS))) {
++        e->hysteresis = ec->hysteresis;
++    }
++    b->soc_min = ec->soc[0];
++    b->soc_max = ec->soc[ec->n - 1];
++}
++
++static void polarization_get(Object *obj, Visitor *v, const char *name,
++                             void *opaque, Error **errp)
++{
++    LiIonBatteryEcm *e = LI_ION_BATTERY_ECM(obj);
++    double val;
++
++    li_ion_battery_sync(LI_ION_BATTERY(obj));
++    val = e->v1 + e->v2;
++    visit_type_number(v, name, &val, errp);
++}
++
++static void polarization_set(Object *obj, Visitor *v, const char *name,
++                             void *opaque, Error **errp)
++{
++    LiIonBatteryEcm *e = LI_ION_BATTERY_ECM(obj);
++    double val;
++
++    if (!visit_type_number(v, name, &val, errp)) {
++        return;
++    }
++    li_ion_battery_sync(LI_ION_BATTERY(obj));
++    e->v1 = val;
++    e->v2 = 0;
++}
++
++static void hyst_state_get(Object *obj, Visitor *v, const char *name,
++                           void *opaque, Error **errp)
++{
++    double val;
++
++    li_ion_battery_sync(LI_ION_BATTERY(obj));
++    val = LI_ION_BATTERY_ECM(obj)->h;
++    visit_type_number(v, name, &val, errp);
++}
++
++#define ECM_FIELD(f) offsetof(LiIonBatteryEcm, f)
++
++static const LiIonNumberProp ecm_numbers[] = {
++    { "r1", ECM_FIELD(r1), 0, 100, ECM_SET_R1, NULL,
++      "First RC pair: resistance per cell, ohm" },
++    { "c1", ECM_FIELD(c1), 1e-6, 1e9, ECM_SET_C1, NULL,
++      "First RC pair: capacitance per cell, F" },
++    { "r2", ECM_FIELD(r2), 0, 100, ECM_SET_R2, NULL,
++      "Second RC pair: resistance per cell, ohm (0: not fitted)" },
++    { "c2", ECM_FIELD(c2), 1e-6, 1e9, ECM_SET_C2, NULL,
++      "Second RC pair: capacitance per cell, F" },
++    { "hysteresis", ECM_FIELD(hysteresis), 0, 1, ECM_SET_HYSTERESIS, NULL,
++      "Largest hysteresis voltage per cell, V" },
++    { "hysteresis-gamma", ECM_FIELD(gamma), 0, 1e6, -1, NULL,
++      "Hysteresis rate: 1/gamma of the capacity moves it by 63 %" },
++};
++
++static void ecm_init(Object *obj)
++{
++    LiIonBattery *b = LI_ION_BATTERY(obj);
++    LiIonBatteryEcm *e = LI_ION_BATTERY_ECM(obj);
++
++    e->c2 = 20000;
++    e->gamma = 50;
++    ecm_chemistry_changed(b);
++}
++
++static void ecm_class_init(ObjectClass *oc, const void *data)
++{
++    LiIonBatteryClass *k = LI_ION_BATTERY_CLASS(oc);
++
++    k->ocv = ecm_ocv;
++    k->dynamic = ecm_dynamic;
++    k->advance = ecm_advance;
++    k->dynamic_power = ecm_dynamic_power;
++    k->chemistry_changed = ecm_chemistry_changed;
++
++    li_ion_class_add_numbers(oc, ecm_numbers, ARRAY_SIZE(ecm_numbers));
++    object_class_property_add(oc, "polarization", "number", polarization_get,
++                              polarization_set, NULL, NULL);
++    object_class_property_set_description(oc, "polarization",
++        "Polarization voltage per cell (RC pairs), V; writing sets the "
++        "first pair and clears the second");
++    object_class_property_add(oc, "hysteresis-voltage", "number",
++                              hyst_state_get, NULL, NULL, NULL);
++    object_class_property_set_description(oc, "hysteresis-voltage",
++        "Present hysteresis voltage per cell, V");
++}
++
++static const TypeInfo ecm_types[] = {
++    {
++        .name          = TYPE_LI_ION_BATTERY_ECM,
++        .parent        = TYPE_LI_ION_BATTERY,
++        .instance_size = sizeof(LiIonBatteryEcm),
++        .instance_init = ecm_init,
++        .class_init    = ecm_class_init,
++    },
++};
++
++DEFINE_TYPES(ecm_types)
+diff --git a/hw/misc/li_ion_battery_tremblay.c b/hw/misc/li_ion_battery_tremblay.c
+new file mode 100644
+index 0000000..f6c60d9
+--- /dev/null
++++ b/hw/misc/li_ion_battery_tremblay.c
+@@ -0,0 +1,147 @@
++/*
++ * Lithium-ion battery: Tremblay (modified Shepherd) model
++ *
++ * O. Tremblay, L.-A. Dessaint, "Experimental Validation of a Battery
++ * Dynamic Model for EV Applications", World Electric Vehicle Journal 3
++ * (2009).  With it = (1 - SoC) * Q the charge drawn and i* the filtered
++ * current (discharge positive in the paper), one cell rests at
++ *
++ *     OCV = E0 - K * Q / (Q - it) * it + A * exp(-B * it)
++ *
++ * and polarization adds  -K * Q / (Q - it) * i*  while discharging and
++ * -K * Q / (it + 0.1 Q) * i*  while charging.  K and B are given here
++ * normalised to the capacity (k = K * Q, b = B * Q), so one parameter set
++ * describes cells of any size; the defaults are the paper's Li-ion cell
++ * (E0 3.7348 V, K 0.00876, A 0.468 V, B 3.5294 for Q = 1 Ah).
++ *
++ * The ohmic resistance, thermal model, protection and safety monitor come
++ * from the base class; the chemistry property only selects their presets.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include <math.h>
++#include "qapi/error.h"
++#include "qapi/visitor.h"
++#include "qemu/module.h"
++#include "hw/misc/li_ion_battery.h"
++
++OBJECT_DECLARE_SIMPLE_TYPE(LiIonBatteryTremblay, LI_ION_BATTERY_TREMBLAY)
++
++struct LiIonBatteryTremblay {
++    LiIonBattery parent_obj;
++
++    double e0;              /* V */
++    double k;               /* polarization, V (K * Q) */
++    double a;               /* exponential zone amplitude, V */
++    double b;               /* exponential zone rate (B * Q) */
++    double tau;             /* current filter, s */
++    double i_filt;          /* A, + charges */
++};
++
++/* Smallest state of charge the equation is evaluated at */
++#define SOC_FLOOR 0.002
++
++static double tremblay_ocv(LiIonBattery *bat, double soc)
++{
++    LiIonBatteryTremblay *t = LI_ION_BATTERY_TREMBLAY(bat);
++    double s = MAX(soc, SOC_FLOOR);
++    double v = t->e0 - t->k * (1 - s) / s + t->a * exp(-t->b * (1 - s));
++
++    return MAX(v, 0.0);
++}
++
++static double tremblay_dynamic(LiIonBattery *bat)
++{
++    LiIonBatteryTremblay *t = LI_ION_BATTERY_TREMBLAY(bat);
++    double s = MIN(MAX(bat->soc, SOC_FLOOR), 1.0);
++    double q = bat->capacity;
++    double it = (1 - s) * q;
++
++    /* K * Q / (...) * i*, with K = k / Q, in volts for i* in A */
++    if (t->i_filt >= 0) {
++        return t->k / q * q / (it + 0.1 * q) * t->i_filt;
++    }
++    return t->k / q * q / (q - it) * t->i_filt;
++}
++
++static void tremblay_advance(LiIonBattery *bat, double i, double dt)
++{
++    LiIonBatteryTremblay *t = LI_ION_BATTERY_TREMBLAY(bat);
++
++    t->i_filt = t->tau > 0 ? i + (t->i_filt - i) * exp(-dt / t->tau) : i;
++}
++
++static double tremblay_dynamic_power(LiIonBattery *bat)
++{
++    LiIonBatteryTremblay *t = LI_ION_BATTERY_TREMBLAY(bat);
++
++    return fabs(tremblay_dynamic(bat) * t->i_filt);
++}
++
++static void filtered_current_get(Object *obj, Visitor *v, const char *name,
++                                 void *opaque, Error **errp)
++{
++    double val;
++
++    li_ion_battery_sync(LI_ION_BATTERY(obj));
++    val = LI_ION_BATTERY_TREMBLAY(obj)->i_filt;
++    visit_type_number(v, name, &val, errp);
++}
++
++#define TR_FIELD(f) offsetof(LiIonBatteryTremblay, f)
++
++static const LiIonNumberProp tremblay_numbers[] = {
++    { "e0", TR_FIELD(e0), 0, 10, -1, NULL, "Constant voltage E0, V" },
++    { "k", TR_FIELD(k), 0, 10, -1, NULL,
++      "Polarization constant normalised to the capacity (K * Q), V" },
++    { "a", TR_FIELD(a), 0, 10, -1, NULL, "Exponential zone amplitude, V" },
++    { "b", TR_FIELD(b), 0, 1000, -1, NULL,
++      "Exponential zone rate normalised to the capacity (B * Q)" },
++    { "polarization-tau", TR_FIELD(tau), 0, 1e6, -1, NULL,
++      "Time constant of the filtered current i*, s" },
++};
++
++static void tremblay_init(Object *obj)
++{
++    LiIonBattery *bat = LI_ION_BATTERY(obj);
++    LiIonBatteryTremblay *t = LI_ION_BATTERY_TREMBLAY(obj);
++
++    t->e0 = 3.7348;
++    t->k = 0.00876;
++    t->a = 0.468;
++    t->b = 3.5294;
++    t->tau = 30;
++    bat->soc_min = 0;
++    bat->soc_max = 1.2;
++}
++
++static void tremblay_class_init(ObjectClass *oc, const void *data)
++{
++    LiIonBatteryClass *k = LI_ION_BATTERY_CLASS(oc);
++
++    k->ocv = tremblay_ocv;
++    k->dynamic = tremblay_dynamic;
++    k->advance = tremblay_advance;
++    k->dynamic_power = tremblay_dynamic_power;
++
++    li_ion_class_add_numbers(oc, tremblay_numbers,
++                             ARRAY_SIZE(tremblay_numbers));
++    object_class_property_add(oc, "filtered-current", "number",
++                              filtered_current_get, NULL, NULL, NULL);
++    object_class_property_set_description(oc, "filtered-current",
++        "Filtered current i* driving the polarization, A (+ charges)");
++}
++
++static const TypeInfo tremblay_types[] = {
++    {
++        .name          = TYPE_LI_ION_BATTERY_TREMBLAY,
++        .parent        = TYPE_LI_ION_BATTERY,
++        .instance_size = sizeof(LiIonBatteryTremblay),
++        .instance_init = tremblay_init,
++        .class_init    = tremblay_class_init,
++    },
++};
++
++DEFINE_TYPES(tremblay_types)
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index 23265f6..ad41c1f 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -168,3 +168,10 @@ system_ss.add(when: 'CONFIG_SBSA_REF', if_true: files('sbsa_ec.c'))
+ 
+ # HPPA devices
+ system_ss.add(when: 'CONFIG_LASI', if_true: files('lasi.c'))
++
++# Lithium-ion battery models for board simulations
++system_ss.add(when: 'CONFIG_LI_ION_BATTERY', if_true: files(
++  'li_ion_battery.c',
++  'li_ion_battery_ecm.c',
++  'li_ion_battery_tremblay.c',
++))
 diff --git a/hw/nvram/Kconfig b/hw/nvram/Kconfig
 index 24cfc18..75d73a7 100644
 --- a/hw/nvram/Kconfig
@@ -5183,6 +7181,292 @@ index 0000000..134837b
 +};
 +
 +#endif /* HW_GPIO_AVR_GPIO_H */
+diff --git a/include/hw/misc/li_ion_battery.h b/include/hw/misc/li_ion_battery.h
+new file mode 100644
+index 0000000..52e6278
+--- /dev/null
++++ b/include/hw/misc/li_ion_battery.h
+@@ -0,0 +1,280 @@
++/*
++ * Lithium-ion battery models for board simulations
++ *
++ * A battery is a user creatable QOM object, so it can be created on the
++ * command line (-object li-ion-battery-ecm,id=bat1,chemistry=lfp,...) or at
++ * run time (QMP object-add), and plugged into a board through a link
++ * property (qom-set /machine/charger battery /objects/bat1).
++ *
++ * The abstract base (TYPE_LI_ION_BATTERY) owns everything that does not
++ * depend on the electrochemical model:
++ *
++ *  - electrical: series cells, capacity, state of charge, ohmic resistance
++ *    with temperature dependence, a constant current load at the
++ *    terminals, fault injection (OCV offset, internal short)
++ *  - thermal: one lumped thermal mass per cell, Joule heating from the
++ *    ohmic and dynamic elements and the internal short, cooling to ambient
++ *  - protection: an optional BMS with separate charge and discharge
++ *    switches (over/under-voltage, over-current), as in DW01-style chips
++ *  - safety: a monitor that never acts but records every excursion from
++ *    the cell's safe operating area (voltage, current, temperature,
++ *    overcharge, pre-charge, float charge, ...), so tests can detect
++ *    unsafe handling by a charger.  The checks are a declarative table;
++ *    the "safety-spec" property exports it as JSON for other tools.
++ *
++ * Subclasses supply the cell voltage as a function of state.
++ *
++ * Electrically a pack is a Thevenin source seen by the board:
++ *
++ *     V_terminal = emf + R * I        (I > 0 charges the pack)
++ *
++ * where emf includes open circuit voltage, polarization and hysteresis and
++ * R is the ohmic resistance.  The board solves its circuit with emf and R,
++ * then advances the battery with the resulting current.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_MISC_LI_ION_BATTERY_H
++#define HW_MISC_LI_ION_BATTERY_H
++
++#include "qom/object.h"
++
++#define TYPE_LI_ION_BATTERY "li-ion-battery"
++OBJECT_DECLARE_TYPE(LiIonBattery, LiIonBatteryClass, LI_ION_BATTERY)
++
++#define TYPE_LI_ION_BATTERY_ECM      "li-ion-battery-ecm"
++#define TYPE_LI_ION_BATTERY_TREMBLAY "li-ion-battery-tremblay"
++
++typedef enum LiIonChemistry {
++    LI_ION_NMC,
++    LI_ION_LCO,
++    LI_ION_LFP,
++    LI_ION_LTO,
++    LI_ION_CHEMISTRIES
++} LiIonChemistry;
++
++typedef enum LiIonTrip {
++    LI_ION_TRIP_NONE,
++    LI_ION_TRIP_OVERVOLTAGE,
++    LI_ION_TRIP_UNDERVOLTAGE,
++    LI_ION_TRIP_OVERCURRENT_CHARGE,
++    LI_ION_TRIP_OVERCURRENT_DISCHARGE,
++} LiIonTrip;
++
++/* Protection circuit thresholds, per cell (V) or for the pack (A, s) */
++typedef struct LiIonProtection {
++    double ov;              /* trip when a cell exceeds this */
++    double ov_release;      /* release when the cell EMF falls below */
++    double uv;              /* trip when a cell falls below this */
++    double uv_release;      /* release when the cell EMF recovers above */
++    double oc_charge;       /* A, instantaneous */
++    double oc_discharge;    /* A */
++    double ov_delay;        /* s the condition must persist */
++    double uv_delay;
++    double oc_delay;
++    double oc_recovery;     /* s after which an over-current trip clears */
++} LiIonProtection;
++
++#define LI_ION_PROTECTION_FIELDS 10
++
++/*
++ * Safe operating area of one cell.  Currents are C-rates (multiples of the
++ * capacity in A), voltages per cell, temperatures in degC.
++ */
++typedef struct LiIonSafetyLimits {
++    double v_max;           /* absolute maximum cell voltage */
++    double v_min;           /* absolute minimum cell voltage */
++    double charge_c;        /* continuous charge current */
++    double pulse_c;         /* peak charge current within a PWM pulse */
++    double discharge_c;     /* continuous discharge current */
++    double t_charge_min;    /* charging allowed between these */
++    double t_charge_max;
++    double t_min;           /* storage / operation */
++    double t_max;
++    double t_runaway;       /* onset of self-heating (thermal runaway) */
++    double heating_rate;    /* degC/min while charging */
++    double soc_max;         /* overcharge beyond rated capacity */
++    double v_precharge;     /* below this OCV only pre-charge current */
++    double precharge_c;
++    double v_damage;        /* cells once below this OCV must not be charged */
++    double v_float;         /* "full": at or above this voltage ... */
++    double float_c;         /* ... charging below this current ... */
++    double float_time;      /* ... for longer than this (s) is float charge */
++    double precharge_time;  /* s of charging below v_precharge */
++} LiIonSafetyLimits;
++
++#define LI_ION_SAFETY_LIMITS 19
++
++/* Safety monitor checks, in the order of the "safety" report */
++typedef enum LiIonCheck {
++    LI_ION_CHECK_OVERVOLTAGE,
++    LI_ION_CHECK_UNDERVOLTAGE,
++    LI_ION_CHECK_CHARGE_CURRENT,
++    LI_ION_CHECK_PULSE_CURRENT,
++    LI_ION_CHECK_DISCHARGE_CURRENT,
++    LI_ION_CHECK_PRECHARGE_CURRENT,
++    LI_ION_CHECK_PRECHARGE_TIMEOUT,
++    LI_ION_CHECK_DEEP_DISCHARGE,
++    LI_ION_CHECK_FLOAT_CHARGE,
++    LI_ION_CHECK_OVERCHARGE,
++    LI_ION_CHECK_CHARGE_TEMPERATURE,
++    LI_ION_CHECK_TEMPERATURE,
++    LI_ION_CHECK_HEATING_RATE,
++    LI_ION_CHECK_THERMAL_RUNAWAY,
++    LI_ION_CHECK_PROTECTION_TRIP,
++    LI_ION_SAFETY_CHECKS
++} LiIonCheck;
++
++typedef struct LiIonSafetyState {
++    bool active;            /* condition currently violated */
++    double timer;           /* s the condition has held */
++    uint32_t count;         /* times it became violated */
++    int64_t first_ns;       /* virtual time of the first violation, -1 */
++    double total;           /* s spent violated */
++    double worst;           /* most extreme signal value while violated */
++} LiIonSafetyState;
++
++struct LiIonBatteryClass {
++    ObjectClass parent_class;
++
++    /* Rest voltage of one cell at @soc, without hysteresis and offset */
++    double (*ocv)(LiIonBattery *b, double soc);
++    /* Dynamic voltage of one cell: polarization, hysteresis (V) */
++    double (*dynamic)(LiIonBattery *b);
++    /* Advance the dynamic state by @dt s with cell current @i (A, +charge) */
++    void (*advance)(LiIonBattery *b, double i, double dt);
++    /* Heat dissipated by the dynamic elements of one cell (W) */
++    double (*dynamic_power)(LiIonBattery *b);
++    /* The chemistry was set: apply chemistry defaults of the subclass */
++    void (*chemistry_changed)(LiIonBattery *b);
++};
++
++struct LiIonBattery {
++    /*< private >*/
++    Object parent_obj;
++
++    /*< public >*/
++    /* configuration */
++    LiIonChemistry chemistry;
++    uint32_t cells;             /* in series */
++    double capacity;            /* Ah */
++    double r0;                  /* ohm per cell at 25 degC */
++    double r_temp_coeff;        /* 1/K: R(T) = R(25) * exp(-k * (T - 25)) */
++    double thermal_mass;        /* J/K per cell */
++    double thermal_resistance;  /* K/W per cell, to ambient */
++    double ambient;             /* degC */
++    double load_current;        /* A at the pack terminals, + discharges */
++    double ocv_offset;          /* V per cell (fault injection) */
++    double internal_short;      /* ohm per cell, 0 = none (fault) */
++    bool protection;            /* protection circuit fitted */
++    LiIonProtection prot;
++    LiIonSafetyLimits safe;
++    uint64_t user_set;          /* parameters set explicitly (presets) */
++
++    /* state */
++    double soc;
++    double soc_min;             /* valid range of the model (may exceed */
++    double soc_max;             /* 0..1: deep discharge, overcharge) */
++    double temperature;         /* degC, cells */
++    bool deep_discharged;       /* OCV has been below safe.v_damage */
++    LiIonTrip trip;
++    LiIonTrip trip_pending;     /* condition being timed */
++    double trip_timer;          /* s the trip condition has persisted */
++    double recovery_timer;
++
++    /* life cycle */
++    bool completed;             /* user_creatable_complete() done */
++    double init_ocv;            /* OCV given before complete, or NaN */
++
++    /* time keeping: an attached battery is advanced by its board */
++    int64_t last_ns;            /* -1 until first used */
++    void (*owner_sync)(void *opaque);
++    void *owner;
++
++    /* last operating point of the pack */
++    double current;             /* A, + charges, net of load, average */
++    double current_peak;        /* A, highest instantaneous charge current */
++    double voltage;             /* V terminal, averaged */
++    double heat;                /* W per cell */
++    double heating_rate;        /* degC/min, filtered */
++
++    /* statistics */
++    double charge_in;           /* Ah */
++    double charge_out;          /* Ah */
++    double energy_in;           /* Wh */
++    double max_temperature;
++    double max_cell_voltage;
++    double min_cell_voltage;
++    uint32_t trips;
++
++    /* safety monitor */
++    LiIonSafetyState safety[LI_ION_SAFETY_CHECKS];
++    double precharge_timer;     /* s charged while below v_precharge */
++};
++
++/* Bits of LiIonBattery.user_set for parameters with defaults */
++enum {
++    LI_ION_SET_R0 = 0,
++    LI_ION_SET_THERMAL_MASS,
++    LI_ION_SET_THERMAL_RESISTANCE,
++    LI_ION_SET_PROT,            /* one bit per LiIonProtection field */
++    LI_ION_SET_SAFE = LI_ION_SET_PROT + LI_ION_PROTECTION_FIELDS,
++    LI_ION_SET_BASE_COUNT = LI_ION_SET_SAFE + LI_ION_SAFETY_LIMITS,
++};
++
++/* Board interface */
++unsigned li_ion_battery_cells(LiIonBattery *b);
++/* Pack EMF: open circuit + dynamic + offset, V */
++double li_ion_battery_emf(LiIonBattery *b);
++/* Pack ohmic resistance at the current temperature, ohm */
++double li_ion_battery_resistance(LiIonBattery *b);
++/*
++ * Load current at the terminals (A, + discharges); 0 while the protection
++ * circuit blocks discharge (undervoltage, discharge over-current)
++ */
++double li_ion_battery_load(LiIonBattery *b);
++/* False while the protection circuit blocks charging (OV, charge OC) */
++bool li_ion_battery_accepts_charge(LiIonBattery *b);
++/* False while the protection circuit blocks discharging (UV, OC) */
++bool li_ion_battery_accepts_discharge(LiIonBattery *b);
++/*
++ * Advance by @dt s.  @i is the average pack current into the terminals
++ * (A, + charges, net of the load), @i_sq its mean square (pulsed charging
++ * dissipates more than the average suggests) and @i_peak the highest
++ * instantaneous charging current.
++ */
++void li_ion_battery_step(LiIonBattery *b, double i, double i_sq,
++                         double i_peak, double dt);
++/* Hand time keeping to a board, or take it back (now = virtual time) */
++void li_ion_battery_attach(LiIonBattery *b, void (*sync)(void *), void *opaque,
++                           int64_t now);
++void li_ion_battery_detach(LiIonBattery *b, int64_t now);
++bool li_ion_battery_attached(LiIonBattery *b);
++/* Bring the state up to the current virtual time */
++void li_ion_battery_sync(LiIonBattery *b);
++/* Number of safety checks that have been violated at least once */
++unsigned li_ion_battery_safety_violations(LiIonBattery *b);
++
++/* Helpers for subclasses */
++double li_ion_battery_temp_factor(LiIonBattery *b);
++/* Piecewise linear interpolation, @x increasing, clamped at the ends */
++double li_ion_interp(const double *x, const double *y, unsigned n, double v);
++
++/* A "number" QOM property stored in a double field of the instance */
++typedef struct LiIonNumberProp {
++    const char *name;
++    size_t offset;              /* of the double in the instance */
++    double min;
++    double max;
++    int user_bit;               /* bit set in user_set when written, -1 */
++    bool (*changed)(Object *obj, Error **errp); /* validate; false undoes */
++    const char *desc;
++} LiIonNumberProp;
++
++void li_ion_class_add_numbers(ObjectClass *oc, const LiIonNumberProp *props,
++                              unsigned count);
++
++const char *li_ion_chemistry_name(LiIonChemistry c);
++
++#endif /* HW_MISC_LI_ION_BATTERY_H */
 diff --git a/include/hw/nvram/avr_eeprom.h b/include/hw/nvram/avr_eeprom.h
 new file mode 100644
 index 0000000..260aaef
@@ -5486,6 +7770,256 @@ index 0000000..6921b55
 +};
 +
 +#endif /* HW_WATCHDOG_AVR_WDT_H */
+diff --git a/qapi/opts-visitor.c b/qapi/opts-visitor.c
+index 3d1a28b..4ddeea5 100644
+--- a/qapi/opts-visitor.c
++++ b/qapi/opts-visitor.c
+@@ -391,6 +391,25 @@ opts_type_bool(Visitor *v, const char *name, bool *obj, Error **errp)
+ }
+ 
+ 
++static bool
++opts_type_number(Visitor *v, const char *name, double *obj, Error **errp)
++{
++    OptsVisitor *ov = to_ov(v);
++    const QemuOpt *opt;
++
++    opt = lookup_scalar(ov, name, errp);
++    if (!opt) {
++        return false;
++    }
++    if (!opt->str || qemu_strtod_finite(opt->str, NULL, obj)) {
++        error_setg(errp, "Parameter '%s' expects a number", opt->name);
++        return false;
++    }
++
++    processed(ov, name);
++    return true;
++}
++
+ static bool
+ opts_type_int64(Visitor *v, const char *name, int64_t *obj, Error **errp)
+ {
+@@ -573,9 +592,7 @@ opts_visitor_new(const QemuOpts *opts)
+     ov->visitor.type_size   = &opts_type_size;
+     ov->visitor.type_bool   = &opts_type_bool;
+     ov->visitor.type_str    = &opts_type_str;
+-
+-    /* type_number() is not filled in, but this is not the first visitor to
+-     * skip some mandatory methods... */
++    ov->visitor.type_number = &opts_type_number;
+ 
+     ov->visitor.optional = &opts_optional;
+     ov->visitor.free = opts_free;
+diff --git a/qapi/qom.json b/qapi/qom.json
+index c55776a..43e8125 100644
+--- a/qapi/qom.json
++++ b/qapi/qom.json
+@@ -624,6 +624,186 @@
+             '*poll-shrink': 'int',
+             '*poll-weight': 'int' } }
+ 
++##
++# @LiIonBatteryProperties:
++#
++# Properties common to the li-ion-battery models: a pack of cells in
++# series with electrical, thermal and protection models and a safety
++# monitor.  A battery is used by plugging it into a board through a
++# link property.
++#
++# @chemistry: cell chemistry: nmc, lco, lfp or lto.  Selects the
++#     defaults of the voltage model, the protection circuit and the
++#     safe operating area (default nmc)
++# @cells: cells in series, 1 to 16 (default 1)
++# @capacity: rated capacity of one cell, Ah (default 2.5)
++# @soc: state of charge, 0 to 1; the model extends beyond both ends
++#     (default 0.5)
++# @ocv: open circuit voltage of one cell, V; sets the state of
++#     charge
++# @r0: ohmic resistance of one cell at 25 degC, ohm (default from
++#     the chemistry)
++# @r-temp-coeff: temperature coefficient of the resistance, 1/K
++#     (default 0.015)
++# @thermal-mass: heat capacity of one cell, J/K (default from the
++#     capacity)
++# @thermal-resistance: thermal resistance of one cell to ambient,
++#     K/W (default from the capacity)
++# @ambient: ambient temperature, degC (default 25)
++# @temperature: cell temperature, degC (default 25)
++# @load-current: load on the pack terminals, A; positive discharges
++#     (default 0)
++# @ocv-offset: shift of the cell OCV curve, V (fault injection,
++#     default 0)
++# @internal-short: internal short circuit resistance of each cell,
++#     ohm; 0 means none (fault injection, default 0)
++# @protection: a protection circuit with charge and discharge
++#     switches is fitted (default false)
++# @deep-discharged: the cell has rested below the damage voltage
++#     before (default false)
++# @prot-ov: protection: over-voltage trip, V per cell
++# @prot-ov-release: protection: over-voltage release (cell EMF), V
++# @prot-uv: protection: under-voltage trip, V per cell
++# @prot-uv-release: protection: under-voltage release (cell EMF), V
++# @prot-oc-charge: protection: charge over-current trip, A
++# @prot-oc-discharge: protection: discharge over-current trip, A
++# @prot-ov-delay: protection: over-voltage detection delay, s
++# @prot-uv-delay: protection: under-voltage detection delay, s
++# @prot-oc-delay: protection: over-current detection delay, s
++# @prot-oc-recovery: protection: over-current recovery time, s
++# @safe-v-max: safe area: maximum cell voltage, V
++# @safe-v-min: safe area: minimum cell voltage, V
++# @safe-charge-c: safe area: continuous charge current, C
++# @safe-pulse-c: safe area: pulse charge current, C
++# @safe-discharge-c: safe area: continuous discharge current, C
++# @safe-t-charge-min: safe area: lowest charging temperature, degC
++# @safe-t-charge-max: safe area: highest charging temperature, degC
++# @safe-t-min: safe area: lowest temperature, degC
++# @safe-t-max: safe area: highest temperature, degC
++# @safe-t-runaway: onset of self-heating (thermal runaway), degC
++# @safe-heating-rate: safe area: heating rate while charging,
++#     degC/min
++# @safe-soc-max: safe area: highest state of charge
++# @safe-v-precharge: safe area: below this rest voltage only the
++#     pre-charge current is allowed, V
++# @safe-precharge-c: safe area: pre-charge current, C
++# @safe-v-damage: safe area: a cell that has rested below this
++#     voltage is damaged, V
++# @safe-v-float: float charge: a cell above this voltage is full, V
++# @safe-float-c: float charge: currents below this, C
++# @safe-float-time: float charge: tolerated duration, s
++# @safe-precharge-time: safe area: pre-charge time limit, s
++#
++# Since: 11.1
++##
++{ 'struct': 'LiIonBatteryProperties',
++  'data': {
++    '*chemistry':           'str',
++    '*cells':               'uint32',
++    '*capacity':            'number',
++    '*soc':                 'number',
++    '*ocv':                 'number',
++    '*r0':                  'number',
++    '*r-temp-coeff':        'number',
++    '*thermal-mass':        'number',
++    '*thermal-resistance':  'number',
++    '*ambient':             'number',
++    '*temperature':         'number',
++    '*load-current':        'number',
++    '*ocv-offset':          'number',
++    '*internal-short':      'number',
++    '*protection':          'bool',
++    '*deep-discharged':     'bool',
++    '*prot-ov':             'number',
++    '*prot-ov-release':     'number',
++    '*prot-uv':             'number',
++    '*prot-uv-release':     'number',
++    '*prot-oc-charge':      'number',
++    '*prot-oc-discharge':   'number',
++    '*prot-ov-delay':       'number',
++    '*prot-uv-delay':       'number',
++    '*prot-oc-delay':       'number',
++    '*prot-oc-recovery':    'number',
++    '*safe-v-max':          'number',
++    '*safe-v-min':          'number',
++    '*safe-charge-c':       'number',
++    '*safe-pulse-c':        'number',
++    '*safe-discharge-c':    'number',
++    '*safe-t-charge-min':   'number',
++    '*safe-t-charge-max':   'number',
++    '*safe-t-min':          'number',
++    '*safe-t-max':          'number',
++    '*safe-t-runaway':      'number',
++    '*safe-heating-rate':   'number',
++    '*safe-soc-max':        'number',
++    '*safe-v-precharge':    'number',
++    '*safe-precharge-c':    'number',
++    '*safe-v-damage':       'number',
++    '*safe-v-float':        'number',
++    '*safe-float-c':        'number',
++    '*safe-float-time':     'number',
++    '*safe-precharge-time': 'number' } }
++
++##
++# @LiIonBatteryEcmProperties:
++#
++# Properties for li-ion-battery-ecm objects: an equivalent circuit
++# model with an OCV table per chemistry, up to two RC pairs and
++# hysteresis.
++#
++# @r1: first RC pair: resistance of one cell, ohm (default from the
++#     chemistry)
++# @c1: first RC pair: capacitance of one cell, F (default from the
++#     chemistry)
++# @r2: second RC pair: resistance of one cell, ohm; 0 means not
++#     fitted (default 0)
++# @c2: second RC pair: capacitance of one cell, F (default 20000)
++# @hysteresis: largest hysteresis voltage of one cell, V (default
++#     from the chemistry)
++# @hysteresis-gamma: hysteresis rate: 1/gamma of the capacity moves
++#     the hysteresis voltage by 63 % (default 50)
++# @polarization: initial polarization voltage of one cell, V
++#     (default 0)
++#
++# Since: 11.1
++##
++{ 'struct': 'LiIonBatteryEcmProperties',
++  'base': 'LiIonBatteryProperties',
++  'data': {
++    '*r1':               'number',
++    '*c1':               'number',
++    '*r2':               'number',
++    '*c2':               'number',
++    '*hysteresis':       'number',
++    '*hysteresis-gamma': 'number',
++    '*polarization':     'number' } }
++
++##
++# @LiIonBatteryTremblayProperties:
++#
++# Properties for li-ion-battery-tremblay objects: the Tremblay
++# (modified Shepherd) model.
++#
++# @e0: constant voltage E0, V (default 3.7348)
++# @k: polarization constant normalised to the capacity (K * Q), V
++#     (default 0.00876)
++# @a: exponential zone amplitude, V (default 0.468)
++# @b: exponential zone rate normalised to the capacity (B * Q)
++#     (default 3.5294)
++# @polarization-tau: time constant of the filtered current, s
++#     (default 30)
++#
++# Since: 11.1
++##
++{ 'struct': 'LiIonBatteryTremblayProperties',
++  'base': 'LiIonBatteryProperties',
++  'data': {
++    '*e0':               'number',
++    '*k':                'number',
++    '*a':                'number',
++    '*b':                'number',
++    '*polarization-tau': 'number' } }
++
+ ##
+ # @MainLoopProperties:
+ #
+@@ -1287,6 +1467,8 @@
+       'if': 'CONFIG_LINUX' },
+     'iommufd',
+     'iothread',
++    'li-ion-battery-ecm',
++    'li-ion-battery-tremblay',
+     'main-loop',
+     { 'name': 'memory-backend-epc',
+       'if': 'CONFIG_LINUX' },
+@@ -1367,6 +1549,8 @@
+                                       'if': 'CONFIG_LINUX' },
+       'iommufd':                    'IOMMUFDProperties',
+       'iothread':                   'IothreadProperties',
++      'li-ion-battery-ecm':         'LiIonBatteryEcmProperties',
++      'li-ion-battery-tremblay':    'LiIonBatteryTremblayProperties',
+       'main-loop':                  'MainLoopProperties',
+       'memory-backend-epc':         { 'type': 'MemoryBackendEpcProperties',
+                                       'if': 'CONFIG_LINUX' },
 diff --git a/target/avr/cpu.c b/target/avr/cpu.c
 index 3591219..381e5a7 100644
 --- a/target/avr/cpu.c
