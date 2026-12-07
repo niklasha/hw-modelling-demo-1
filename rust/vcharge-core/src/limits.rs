@@ -151,6 +151,21 @@ pub const LEAK_LATCH_MS: u16 = 1000;
 pub const GATE_LATCH_MS: u16 = 20;
 /// Sense chain implausible (FLT-005) this long latches a fault
 pub const ADC_LATCH_MS: u16 = 1000;
+/// Current-sense probe (SAF-016, FLT-005): after PROBE_PERIOD_MS of
+/// continuous gate-on time the gate is off for one cycle, and the next
+/// measurement must read below I_OPEN_MA.  A frozen input (R5 open: ADC1
+/// holds its last value) keeps reading the charge current.  PROBE_LATCH
+/// failed probes in a row latch a sense-chain fault: at most
+/// PROBE_LATCH x (PROBE_PERIOD_MS + CYCLE_MS) + CYCLE_MS = 830 ms after
+/// the input froze, inside the 1 s reaction time.  The A1 filter's time
+/// constant is about 1 ms and the gate has been off 6 ms or more when
+/// the current channel is sampled, so a working input reads near zero.
+/// One cycle in 41 without charge costs 2.4 % of the charge rate.  After
+/// a probe the duty may not rise until the current reads back what it read
+/// before the probe, nor after a failed probe until one passes
+/// (`spec::probe_capped`).
+pub const PROBE_PERIOD_MS: u16 = 400;
+pub const PROBE_LATCH: u16 = 2;
 /// Temperature sensor open or shorted (SAF-013) this long latches a fault
 pub const NTC_LATCH_MS: u16 = 1000;
 /// Above T_chg_max + 10 K (SAF-013) this long latches a fault
@@ -169,6 +184,10 @@ pub const CV_BAND_MV_PER_CELL: u16 = 20;
 pub const RECHG_MS: u16 = 1000;
 /// CV current more than 20 % above its minimum for RISE_MS (BAT-010)
 pub const RISE_MS: u16 = 60_000;
+/// The CV minimum is taken only after the gate has been on this long: a
+/// session starting (or resuming) on a nearly full cell reaches the CV band
+/// while the regulator is still ramping, and that current is no minimum
+pub const CV_SETTLE_MS: u16 = 1000;
 pub const RISE_MARGIN_MA: u16 = 10;
 /// Heating rate is measured over windows of this length (SAF-012)
 pub const TREF_MS: u16 = 10_000;

@@ -25,8 +25,8 @@ tests add about 7 minutes in parallel.
 
 | Firmware | Passed | Expected failures | Skipped | Failed |
 |---|---|---|---|---|
-| li-charger 3.2.1 | 214 | 69 (15 LC defects, HW-1 to HW-3) | 18 | 0 |
-| vcharge 0.1.0 | 284 | 16 (VC-1, VC-2, VC-R1, VC-A1, HW-1, HW-3) | 23 | 0 |
+| li-charger 3.2.1 | 215 | 69 (15 LC defects, HW-1 to HW-3) | 18 | 0 |
+| vcharge 0.1.0 | 286 | 14 (VC-R1, VC-A1, HW-1, HW-3) | 23 | 0 |
 
 The first runs failed 98 tests on li-charger and 30 on vcharge. Part of
 li-charger's 98 were the oracle's own mistakes, fixed before any defect was
@@ -41,8 +41,16 @@ between polls for a time estimated from the emulation speed, so a heavily
 loaded machine sees coarser samples in virtual time. Gate edges, maxima and
 charge are still exact, but a rule that needs a sample inside a short
 window can miss it. In a full parallel run of the whole test tree,
-`test_full_cycle[3S]` (li-charger) once timed out waiting for the oracle
-to see the pack full; it passed three times out of three when run alone.
+`test_full_cycle[3S]` (li-charger) sometimes times out waiting for the
+oracle to see the pack full. It happens in full runs, and about one run in
+three even alone: 2 of 3 passed alone on 7 December, on the committed code
+as well as with that day's changes.
+The chaos tests schedule their events by polls, so under load a seed takes
+a different path: in one loaded run `test_chaos_smoke[1S]` (seed
+2229494319) pulled the pack at the end of CV, with the PWM at 0, and
+li-charger switched the gate on 88 ms later with no pack (SAF-001, the
+LC-13 mechanism before termination). Alone, the same seed passed. The
+gate edge is exact, so this is li-charger's behaviour, reached by chance.
 
 ## Contents
 

@@ -85,7 +85,9 @@ pub fn led_on(p: &Pattern, t_ms: u32) -> bool {
     k < p.flashes as u32 && x % slot < p.on_ms as u32
 }
 
-/// The state to show (UI-001); `Charging` only while the gate is on (UI-008)
+/// The state to show (UI-001); `Charging` only while the gate is on (UI-008).
+/// A current-sense probe's one gate-off cycle is part of charging: shown
+/// as such when the charge resumes after it (`probe_duty`).
 pub fn indication(k: &Kernel) -> Indication {
     match k.fault {
         Some(f) => match class_of(f) {
@@ -100,7 +102,7 @@ pub fn indication(k: &Kernel) -> Indication {
                 Indication::Full
             } else if k.stopped {
                 Indication::Stopped
-            } else if k.prev_duty > 0 {
+            } else if k.prev_duty > 0 || k.probe_duty > 0 {
                 Indication::Charging
             } else {
                 Indication::Checking

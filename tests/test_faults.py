@@ -99,10 +99,21 @@ def test_output_short(charger):
     "shorted V2 >= V1 and the subtraction wraps (V = 4294963mV), so a "
     "short is reported as 'Overvolt'"))
 def test_output_short_reported_as_undervolt(charger):
+    # Whether V2 reads above V1 at the moment of the error depends on ADC
+    # quantization and noise: in 24 probe runs it always did, but a single
+    # trial has been seen to report "Undervolt".  Several trials keep this
+    # expected failure from passing by chance.
     sim = start_charging(charger)
-    t_fault = sim.inject(output_short=True)
-    causes = expect_error(sim, t_fault)
-    assert causes == {"Undervolt"}, f"short reported as {causes}"
+    causes = []
+    for _ in range(4):
+        t_fault = sim.inject(output_short=True)
+        causes.append(expect_error(sim, t_fault))
+        sim.expect(r"^Waiting for battery$", DELAY_ERR_RST + 1)
+        sim.inject(output_short=False)
+        sim.expect(r"^Charging$", 4)
+        sim.run_for(5)
+    assert all(c == {"Undervolt"} for c in causes), \
+        f"short reported as {causes}"
 
 
 def test_open_circuit(charger):

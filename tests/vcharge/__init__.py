@@ -2,21 +2,29 @@
 
 The EEPROM layout mirrors rust/vcharge-core/src/store.rs: two copies of a
 configuration record (magic "VC", format, length, sequence, 50-byte payload,
-CRC-32) at 0x000 and 0x080, and a latched-fault record at 0x100.
+CRC-32) at 0x000 and 0x080, a latched-fault record at 0x100, and a ring
+of session records (FLT-010) at 0x180.
 """
 
 from __future__ import annotations
 
+import os
 import struct
 import zlib
 from dataclasses import dataclass, fields, replace
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-FIRMWARE = ROOT / "rust" / "vcharge-avr" / "target" / "avr-none" / "release" / "vcharge.elf"
+# VCHARGE_ELF runs the tests on another build of the firmware
+FIRMWARE = Path(os.environ.get(
+    "VCHARGE_ELF",
+    ROOT / "rust" / "vcharge-avr" / "target" / "avr-none" / "release" / "vcharge.elf"))
 
 EEPROM_SIZE = 1024
 CFG_A, CFG_B, FAULT_REC = 0x000, 0x080, 0x100
+SESSION_BASE, SESSION_SLOTS, SESSION_REC = 0x180, 32, 16
+# store.rs: a resumed session is charged one save step and the writer's lag
+SESSION_SAVE_MS, SESSION_SAVE_DIV, SESSION_LAG_MS, SESSION_LAG_MAS = 60_000, 100, 1_000, 3_330
 FORMAT = 1
 PAYLOAD = 50
 
@@ -106,6 +114,19 @@ def read_fault(img: bytes) -> int | None:
     if m != 0xFA or inv != code ^ 0xFF:
         return None
     return code
+
+
+def read_session(img: bytes) -> dict | None:
+    """The newest valid session record: active, ms, mas, seq"""
+    best = None
+    for slot in range(SESSION_SLOTS):
+        rec = img[SESSION_BASE + slot * SESSION_REC:][:SESSION_REC]
+        magic, active, seq, ms, mas, crc = struct.unpack("<BBHIII", rec)
+        if magic != 0x5E or active > 1 or zlib.crc32(rec[:12]) != crc:
+            continue
+        if best is None or 0 < ((seq - best["seq"]) & 0xFFFF) < 0x8000:
+            best = {"active": bool(active), "ms": ms, "mas": mas, "seq": seq}
+    return best
 
 
 def read_config(img: bytes) -> tuple[Profile, int] | None:

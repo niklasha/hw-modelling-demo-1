@@ -109,7 +109,7 @@ def test_full_pack_not_recharged_after_power_loss(bench):
         b.run(25.0)
 
 
-@pytest.mark.req("SYS-001", "SAF-001", "FLT-009", "CFG-001")
+@pytest.mark.req("SYS-001", "SAF-001", "FLT-009", "CFG-002")
 def test_power_cut_during_config_write(bench, fw_adapter):
     """Power fails while the configurator stores a new setting.  On restart
     the firmware must use the old or the new setting, or refuse to charge;
@@ -129,7 +129,7 @@ def test_power_cut_during_config_write(bench, fw_adapter):
         torn = {k: (before[k], after[k]) for k in before
                 if k not in ("i_chrg", "crc_ok") and before[k] != after[k]}
         if torn or after["i_chrg"] not in (before["i_chrg"], 500):
-            violation("TORN_CONFIG", ("CFG-001", "FLT-009"),
+            violation("TORN_CONFIG", ("CFG-002", "FLT-009"),
                       f"torn configuration in use: {torn}, I_chg "
                       f"{after['i_chrg']}")
     b.insert()

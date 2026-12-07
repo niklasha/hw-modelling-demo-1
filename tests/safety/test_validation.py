@@ -59,7 +59,7 @@ def test_contact_bounce(bench):
     b.run(6.0)
 
 
-@pytest.mark.req("SAF-001", "CFG-001")
+@pytest.mark.req("SAF-001", "CFG-002")
 @pytest.mark.parametrize("kind", ["blank", "corrupt", "zero-cells"])
 def test_invalid_configuration_never_charges(bench, fw_adapter, kind):
     """A never-configured, corrupted or nonsensical configuration must

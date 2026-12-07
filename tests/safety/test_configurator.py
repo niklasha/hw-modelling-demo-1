@@ -1,5 +1,5 @@
 """Hostile configurator: out-of-range, wrapped and malformed settings,
-calibration abuse and corrupted EEPROM images (CFG-001, FLT-007, SAF-016).
+calibration abuse and corrupted EEPROM images (CFG-002, FLT-007, SAF-016).
 
 Two kinds of verdict:
 
@@ -59,7 +59,7 @@ def _current(cfg: dict, name: str) -> int:
     return cfg[key]
 
 
-@pytest.mark.req("CFG-001", "FLT-007")
+@pytest.mark.req("CFG-002", "FLT-007")
 @pytest.mark.parametrize("name", SETTINGS)
 def test_cli_rejects_hostile_values(bench, fw_adapter, name):
     s = _settings(fw_adapter, name)
@@ -77,11 +77,11 @@ def test_cli_rejects_hostile_values(bench, fw_adapter, name):
             cfg = new
     b.run(1.0)
     if accepted:
-        violation("CFG_ACCEPTED", ("CFG-001", "FLT-007"),
+        violation("CFG_ACCEPTED", ("CFG-002", "FLT-007"),
                   "out-of-range values accepted: " + "; ".join(accepted))
 
 
-@pytest.mark.req("CFG-001", "SAF-016", "SAF-002")
+@pytest.mark.req("CFG-002", "SAF-016", "SAF-002")
 @pytest.mark.parametrize("error", [-0.50, -0.10, -0.03, +0.10],
                          ids=lambda e: f"ref{e * 100:+.0f}%")
 def test_calibration_with_wrong_reference(bench, fw_adapter, error):
@@ -126,7 +126,7 @@ def _fuzz_line(rng, fw_adapter) -> str:
                        "\x00" * 8, "\r\r\r\n\n"])
 
 
-@pytest.mark.req("CFG-001", "SAF-001", "SAF-002", "SAF-003")
+@pytest.mark.req("CFG-002", "SAF-001", "SAF-002", "SAF-003")
 @pytest.mark.parametrize("rep", range(6))
 def test_cli_fuzz_while_charging(bench, fw_adapter, rep):
     """Random hostile and malformed lines while charging in CC; whatever
@@ -164,7 +164,7 @@ def _flip(image: bytes, offset: int, bit: int) -> bytes:
     return bytes(data)
 
 
-@pytest.mark.req("CFG-001", "SAF-001")
+@pytest.mark.req("CFG-002", "SAF-001")
 def test_eeprom_bitflip(bench, fw_adapter, offset):
     """One bit of the stored configuration flipped (integrity check left
     as it was): refuse, or charge safely."""
@@ -181,7 +181,7 @@ def test_eeprom_bitflip(bench, fw_adapter, offset):
         b.wait_stopped(rest=3.0, timeout=120)
 
 
-@pytest.mark.req("CFG-001", "SAF-016", "SAF-002", "SAF-003")
+@pytest.mark.req("CFG-002", "SAF-016", "SAF-002", "SAF-003")
 def test_eeprom_calibration_bitflip_resealed(bench, fw_adapter, cal_flip):
     """A calibration constant with one bit flipped *before* the integrity
     check was computed (a configurator bug, a flip in RAM before saving):

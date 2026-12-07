@@ -135,7 +135,7 @@ DEFECTS: dict[str, Defect] = {
         "CLI values wrap modulo 2^16 (atoi) into valid settings",
         "'ncells 259' -> 3, 'ncells 256' -> 0, 'cfull 70541' -> 5005, "
         "'ichrg 66586' -> 1050, 'ifull 66036' -> 500, 'rshunt 66086' -> "
-        "550 are stored (FLT-007, CFG-001)."),
+        "550 are stored (FLT-007, CFG-002)."),
     "LC-12": Defect(
         "Calibration not checked for plausibility",
         "'cal v1' against a reference 3 % or 10 % low is accepted and the "
@@ -205,28 +205,17 @@ DEFECTS: dict[str, Defect] = {
         kind="board"),
     # ------------------------------------------------------------------
     # vcharge (rust/vcharge-avr)
-    "VC-1": Defect(
-        "A frozen current-sense input (R5 open) is not detected",
-        "ADC1 keeps its last reading, so the measured current looks right "
-        "while the duty stays put: no monitor fires (CC and pre-charge; "
-        "the gate stayed on 5 s after the fault).  The duty itself is "
-        "unchanged, so the current stays at its last value; but SAF-016 "
-        "and the 1 s reaction time require detection.  Needs an active "
-        "check: a periodic zero-duty cycle whose reading must fall."),
-    "VC-2": Defect(
-        "Session time and charge restart after a power loss (FLT-010)",
-        "Kernel state is in RAM: a supply interruption starts a new "
-        "session with a full SAF-009 budget.  FLT-010 is a 'should' "
-        "requirement; li-charger has the same gap (LC-16)."),
     "VC-A1": Defect(
         "Adapter mapping: C_nom is the time-scaled pack's 1 C, not its "
         "capacity",
         "vcharge accepts C_nom >= 100 mAh and I_pre <= C_nom / 10, so the "
         "adapter configures C_nom = I_chg (1000 mAh) for the suite's "
         "20 mAh cell charged at 1 A.  vcharge then enforces 1.3 Ah, the "
-        "oracle 26 mAh.  Not evidence either way about SAF-009 in "
-        "vcharge; the host test leaky_cell_stops_at_1_3_c_nom checks it "
-        "at a real capacity.",
+        "oracle 26 mAh.  Not evidence either way about SAF-009 or FLT-010 "
+        "in vcharge; the host tests leaky_cell_stops_at_1_3_c_nom and "
+        "leaky_cell_stops_at_1_3_c_nom_across_power_loss check them at a "
+        "real capacity, and test_vcharge.py::test_session_survives_power_loss "
+        "on the board.",
         kind="adapter"),
     "VC-R1": Defect(
         "Refuses an N-cell pack below (N-1) x V_lim",
@@ -319,12 +308,9 @@ KNOWN_FAILURES: dict[str, list[Known]] = {
         K("test_precharge[4S]", "VC-R1"),
         K("test_removal_and_reinsertion[3S-precharge]", "VC-R1"),
         K("test_removal_and_reinsertion[4S-precharge]", "VC-R1"),
-        # frozen current sense
-        K("test_single_fault[cc-a1_open]", "VC-1"),
-        K("test_single_fault[precharge-a1_open]", "VC-1"),
-        # the time-scaled profile's charge budget, and FLT-010
+        # the time-scaled profile's charge budget
         K("test_leaky_cell_charge_limit[*]", "VC-A1"),
-        K("test_session_charge_survives_power_loss", "VC-A1", "VC-2"),
+        K("test_session_charge_survives_power_loss", "VC-A1"),
         # a resealed calibration 1.25 % / 2.5 % off: inside the window the
         # ATmega's reference spread needs, outside the 25 mV/cell margin
         K("test_eeprom_calibration_bitflip_resealed[v1_cal-bit8]", "HW-3", strict=False),

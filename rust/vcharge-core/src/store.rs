@@ -308,6 +308,131 @@ pub fn decode_fault(b: [u8; 3]) -> Option<Fault> {
     fault_from(b[1])
 }
 
+// ---------------------------------------------------------------------------
+// The session budget across power loss (FLT-010)
+//
+// The kernel's SAF-009 counters (session time and charge) live in RAM.  The
+// shell saves them in a ring of small records whenever they have advanced
+// by one save step, and a restart resumes the session from the newest valid
+// record plus one save step and the writer's lag.
+//
+// Why that is enough: let S be the newest valid record.  If no later record
+// was queued, the counters had advanced less than one step past S when the
+// power failed.  If one was queued (at most one step plus one cycle past S)
+// and never completed, the power failed while the writer still had it,
+// which is under SESSION_LAG_MS: a record is 16 bytes at 3.4 ms each, behind
+// at most one configuration record (64 bytes) and the fault record (3).  A
+// record torn by the power loss fails its CRC and S is still the one before
+// it, in another slot.  A power loss therefore never hands budget back; each
+// one spends at most a step, so blips far faster than the save interval
+// still end the session (SessionLimit, cleared by removing the pack).
+
+/// 32 16-byte records at 0x180..0x380, written in rotation: about 300
+/// saves in a 4 h session put 10 writes on each slot
+pub const SESSION_BASE: usize = 0x180;
+pub const SESSION_SLOTS: usize = 32;
+/// magic(1) flags(1) seq(2) session_ms(4) session_mas(4) crc(4)
+pub const SESSION_REC: usize = 16;
+pub const SESSION_MAGIC: u8 = 0x5E;
+/// Save when the session time has advanced by this much...
+pub const SESSION_SAVE_MS: u32 = 60_000;
+/// ...or the charge by 1/100 of the 1.3 x C_nom budget
+pub const SESSION_SAVE_DIV: u32 = 100;
+/// Bound on the time a queued record waits to be complete in EEPROM
+/// (under 0.3 s), with margin, and the charge the board can deliver in it
+/// (the pulse limit; a measured current above it latches OverCurrent)
+pub const SESSION_LAG_MS: u32 = 1_000;
+pub const SESSION_LAG_MAS: u32 = crate::limits::I_HW_PULSE_MA;
+
+/// The kernel's session counters, as saved
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Session {
+    pub active: bool,
+    pub ms: u32,
+    pub mas: u32,
+}
+
+pub const NO_SESSION: Session = Session { active: false, ms: 0, mas: 0 };
+
+pub fn session_addr(slot: usize) -> usize {
+    SESSION_BASE + (slot % SESSION_SLOTS) * SESSION_REC
+}
+
+pub fn encode_session(s: &Session, seq: u16) -> [u8; SESSION_REC] {
+    let mut b = [0u8; SESSION_REC];
+    b[0] = SESSION_MAGIC;
+    b[1] = s.active as u8;
+    b[2..4].copy_from_slice(&seq.to_le_bytes());
+    b[4..8].copy_from_slice(&s.ms.to_le_bytes());
+    b[8..12].copy_from_slice(&s.mas.to_le_bytes());
+    let crc = crc32(&b[..12]);
+    b[12..16].copy_from_slice(&crc.to_le_bytes());
+    b
+}
+
+pub fn decode_session(b: &[u8; SESSION_REC]) -> Option<(Session, u16)> {
+    let crc = u32::from_le_bytes([b[12], b[13], b[14], b[15]]);
+    if b[0] != SESSION_MAGIC || b[1] > 1 || crc32(&b[..12]) != crc {
+        return None;
+    }
+    let seq = u16::from_le_bytes([b[2], b[3]]);
+    let ms = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+    let mas = u32::from_le_bytes([b[8], b[9], b[10], b[11]]);
+    Some((Session { active: b[1] == 1, ms, mas }, seq))
+}
+
+/// The newest valid record of the ring: (session, seq, slot).  Sequence
+/// numbers wrap, so "newer" is a forward distance below half the range.
+/// `rec(slot)` reads one record, so the ring need not be in RAM at once.
+pub fn newest_session<F: FnMut(usize) -> [u8; SESSION_REC]>(mut rec: F) -> Option<(Session, u16, usize)> {
+    let mut best: Option<(Session, u16, usize)> = None;
+    for slot in 0..SESSION_SLOTS {
+        if let Some((s, seq)) = decode_session(&rec(slot)) {
+            best = match best {
+                Some((_, bseq, _)) if seq.wrapping_sub(bseq) == 0 || seq.wrapping_sub(bseq) >= 0x8000 => best,
+                _ => Some((s, seq, slot)),
+            };
+        }
+    }
+    best
+}
+
+/// One save step of charge, mA*s: 1/100 of the 1.3 x C_nom budget
+pub fn session_q_step(c: &Config) -> u32 {
+    c.c_nom_mah as u32 * 4680 / SESSION_SAVE_DIV
+}
+
+/// Whether `now` must be saved, given the last record written
+pub fn session_save_due(saved: &Session, now: &Session, q_step: u32) -> bool {
+    if saved.active != now.active {
+        return true;
+    }
+    if !now.active {
+        return false;
+    }
+    // Within a session the counters only grow; smaller ones mean a new
+    // session (a top-up) began in the same cycle as the old one ended
+    now.ms < saved.ms
+        || now.mas < saved.mas
+        || now.ms - saved.ms >= SESSION_SAVE_MS
+        || now.mas - saved.mas >= q_step
+}
+
+/// The counters to resume with after a restart: the saved ones plus one
+/// save step and the writer's lag (see above), capped where the kernel
+/// caps them
+pub fn session_resume(saved: &Session, q_step: u32) -> Session {
+    if !saved.active {
+        return NO_SESSION;
+    }
+    let cap = crate::limits::MS_CAP;
+    Session {
+        active: true,
+        ms: saved.ms.saturating_add(SESSION_SAVE_MS + SESSION_LAG_MS).min(cap),
+        mas: saved.mas.saturating_add(q_step).saturating_add(SESSION_LAG_MAS).min(cap),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -341,6 +466,67 @@ mod tests {
         assert_eq!(newest(Some((c, 3)), Some((c, 2))).unwrap().2, CFG_A);
         assert_eq!(newest(Some((c, 0)), Some((c, 0xFFFF))).unwrap().2, CFG_A);
         assert_eq!(newest(None, Some((c, 5))).unwrap().2, CFG_B);
+    }
+
+    #[test]
+    fn session_record_round_trip_and_crc() {
+        let s = Session { active: true, ms: 123_456, mas: 7_890_123 };
+        let mut r = encode_session(&s, 41);
+        assert_eq!(decode_session(&r), Some((s, 41)));
+        r[6] ^= 0x10;
+        assert_eq!(decode_session(&r), None);
+        assert_eq!(decode_session(&[0xFF; SESSION_REC]), None);
+        assert_eq!(decode_session(&[0x00; SESSION_REC]), None);
+    }
+
+    #[test]
+    fn newest_session_wins_across_wrap() {
+        let s = |ms| Session { active: true, ms, mas: 0 };
+        let mut ring = [[0xFFu8; SESSION_REC]; SESSION_SLOTS];
+        assert_eq!(newest_session(|i| ring[i]), None);
+        ring[6] = encode_session(&s(1), 0xFFFE);
+        ring[7] = encode_session(&s(2), 0xFFFF);
+        ring[0] = encode_session(&s(3), 0x0000);
+        ring[1] = encode_session(&s(4), 0x0001);
+        let (n, seq, slot) = newest_session(|i| ring[i]).unwrap();
+        assert_eq!((n.ms, seq, slot), (4, 1, 1));
+        // A record torn by a power loss: the one before it wins
+        ring[1][9] ^= 1;
+        assert_eq!(newest_session(|i| ring[i]).unwrap().0.ms, 3);
+    }
+
+    #[test]
+    fn session_saves_on_steps_and_transitions() {
+        let q = 10_000;
+        let a = Session { active: true, ms: 100_000, mas: 50_000 };
+        assert!(!session_save_due(&NO_SESSION, &NO_SESSION, q));
+        assert!(session_save_due(&NO_SESSION, &a, q));
+        assert!(session_save_due(&a, &NO_SESSION, q));
+        assert!(!session_save_due(&a, &Session { ms: a.ms + SESSION_SAVE_MS - 10, ..a }, q));
+        assert!(session_save_due(&a, &Session { ms: a.ms + SESSION_SAVE_MS, ..a }, q));
+        assert!(!session_save_due(&a, &Session { mas: a.mas + q - 1, ..a }, q));
+        assert!(session_save_due(&a, &Session { mas: a.mas + q, ..a }, q));
+        // A top-up restarted the counters within one cycle
+        assert!(session_save_due(&a, &Session { active: true, ms: 10, mas: 0 }, q));
+    }
+
+    #[test]
+    fn resume_never_hands_budget_back() {
+        let q = 10_000;
+        assert_eq!(session_resume(&NO_SESSION, q), NO_SESSION);
+        let s = Session { active: true, ms: 5_000, mas: 1_000 };
+        let r = session_resume(&s, q);
+        assert!(r.active && r.ms == 5_000 + SESSION_SAVE_MS + SESSION_LAG_MS
+                && r.mas == 1_000 + q + SESSION_LAG_MAS);
+        let big = Session { active: true, ms: u32::MAX - 1, mas: u32::MAX };
+        let r = session_resume(&big, q);
+        assert_eq!((r.ms, r.mas), (crate::limits::MS_CAP, crate::limits::MS_CAP));
+    }
+
+    #[test]
+    fn session_ring_fits_below_free_eeprom() {
+        assert!(SESSION_BASE >= RESETS_REC + 8);
+        assert!(session_addr(SESSION_SLOTS - 1) + SESSION_REC <= EEPROM_SIZE);
     }
 
     #[test]

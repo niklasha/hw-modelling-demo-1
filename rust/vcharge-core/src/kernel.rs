@@ -120,6 +120,12 @@ fn deb_x(cond: bool, ms: u16) -> (r: u16)
     if cond { tick16_x(ms) } else { 0 }
 }
 
+fn deb_held_x(hold: bool, cond: bool, ms: u16) -> (r: u16)
+    ensures r == deb_held(hold, cond, ms),
+{
+    if hold { ms } else { deb_x(cond, ms) }
+}
+
 fn in_window_x(t: &Thr, c: &Config, m: &Meas) -> (r: bool)
     requires thr_ok(*t, *c),
     ensures r == in_window(*c, *m),
@@ -168,6 +174,7 @@ pub open(crate) spec fn service_cleared(pre: Kernel, post: Kernel) -> bool {
     &&& post.fault is None
     &&& post.window_ms == 0
     &&& post.prev_duty == pre.prev_duty
+    &&& post.probe_fails == 0
 }
 
 impl Kernel {
@@ -189,6 +196,7 @@ impl Kernel {
             rechg_ms: 0,
             i_min_cv: I_MIN_INIT,
             rise_ms: 0,
+            on_ms: 0,
             t_ref_dc: 0,
             t_ref_ms: 0,
             ov_ms: 0,
@@ -202,8 +210,28 @@ impl Kernel {
             ntc_bad_ms: 0,
             ot_ms: 0,
             pulse_ms: 0,
+            probe_ms: 0,
+            probe_duty: 0,
+            probe_fails: 0,
+            probe_i: 0,
             stopped: false,
             fault: f,
+        }
+    }
+
+    /// State after a power loss in a session that had used `ms` and `mas`
+    /// of its budget (FLT-010): as at power-up, but inside that session.
+    /// The heating-rate window (SAF-012) ends in the first cycle against a
+    /// reference no reading exceeds, so that cycle cannot trip and takes
+    /// its temperature as the new reference, as a session start does.
+    pub open(crate) spec fn spec_resume(f: Option<Fault>, ms: u32, mas: u32) -> Kernel {
+        Kernel {
+            in_session: true,
+            session_ms: ms,
+            session_mas: mas,
+            t_ref_dc: i16::MAX,
+            t_ref_ms: (TREF_MS - CYCLE_MS) as u16,
+            ..Kernel::spec_init(f)
         }
     }
 
@@ -225,6 +253,7 @@ impl Kernel {
             rechg_ms: 0,
             i_min_cv: I_MIN_INIT,
             rise_ms: 0,
+            on_ms: 0,
             t_ref_dc: 0,
             t_ref_ms: 0,
             ov_ms: 0,
@@ -238,6 +267,10 @@ impl Kernel {
             ntc_bad_ms: 0,
             ot_ms: 0,
             pulse_ms: 0,
+            probe_ms: 0,
+            probe_duty: 0,
+            probe_fails: 0,
+            probe_i: 0,
             stopped: false,
             fault: persisted,
         }
@@ -278,12 +311,13 @@ impl Kernel {
             b == stage_b(*c, *self, *a, *m, cmd),
     {
         let pd = self.prev_duty;
+        let chk = pd == 0 && self.probe_ms >= PROBE_PERIOD_MS;
         let vt = v_target_x(t, c, m);
         let it = i_target_x(t, c, m);
         let near_vt = m.v_mv as u32 + t.cv_band as u32 >= vt as u32;
-        let cv = pd > 0 && near_vt;
+        let cv = !chk && pd > 0 && near_vt;
         let at_cv = m.adc_ok && !a.stopped && near_vt;
-        let term_ms = deb_x(at_cv && m.i_ma <= c.i_term_ma, a.term_ms);
+        let term_ms = deb_held_x(chk, at_cv && m.i_ma <= c.i_term_ma, a.term_ms);
         let done = a.done || term_ms >= TERM_MS;
         let full_ms = if a.done { tick_x(a.full_ms) } else { 0 };
         let rechg_ms = deb_x(
@@ -294,7 +328,8 @@ impl Kernel {
         // Charge: mA x 10 ms per cycle, carried in mA*ms below one mA*s
         let q: u32 = a.mas_frac as u32 + if pd > 0 { m.i_ma as u32 * CYCLE_MS as u32 } else { 0 };
         let add: u32 = q / 1000;
-        let i_min_cv = if cv && m.i_ma < a.i_min_cv { m.i_ma } else { a.i_min_cv };
+        let on_ms = deb_held_x(chk, pd > 0, self.on_ms);
+        let i_min_cv = if cv && on_ms >= CV_SETTLE_MS && m.i_ma < a.i_min_cv { m.i_ma } else { a.i_min_cv };
         let rise = cv && m.i_ma as u32 > i_min_cv as u32 + i_min_cv as u32 / 5 + RISE_MARGIN_MA as u32;
         let session_runs = a.in_session && !a.done && !a.stopped;
         let tw = a.in_session && tick16_x(a.t_ref_ms) >= TREF_MS;
@@ -318,27 +353,36 @@ impl Kernel {
         b.term_ms = term_ms;
         b.rechg_ms = rechg_ms;
         b.i_min_cv = i_min_cv;
-        b.rise_ms = deb_x(rise, a.rise_ms);
+        b.on_ms = on_ms;
+        b.rise_ms = deb_held_x(chk, rise, a.rise_ms);
         if !a.in_session || tw {
             b.t_ref_dc = m.t_dc;
             b.t_ref_ms = 0;
         } else {
             b.t_ref_ms = tick16_x(a.t_ref_ms);
         }
-        b.ov_ms = deb_x(m.adc_ok && m.v_mv > t.guard, self.ov_ms);
-        b.oc_ms = deb_x(pd > 0 && m.i_ma as u32 > i_hard, self.oc_ms);
+        b.ov_ms = deb_held_x(chk, m.adc_ok && m.v_mv > t.guard, self.ov_ms);
+        b.oc_ms = deb_held_x(chk, pd > 0 && m.i_ma as u32 > i_hard, self.oc_ms);
         b.dead_ms = deb_x(
             pd == 0 && m.adc_ok && m.v_mv >= V_ABSENT_MV && m.v_mv < t.dead,
             self.dead_ms,
         );
-        b.noi_ms = deb_x(pd >= DUTY_OC && m.i_ma < I_OPEN_MA && in_window_x(t, c, m), self.noi_ms);
+        b.noi_ms = deb_held_x(chk, pd >= DUTY_OC && m.i_ma < I_OPEN_MA && in_window_x(t, c, m), self.noi_ms);
         b.off_ms = off_ms;
         b.leak_ms = deb_x(pd == 0 && off_ms >= OFF_SETTLE_MS && m.i_ma > I_LEAK_MA, self.leak_ms);
         b.gate_ms = deb_x(pd == 0 && m.gate_high, self.gate_ms);
         b.adc_bad_ms = deb_x(!m.adc_ok, self.adc_bad_ms);
         b.ntc_bad_ms = deb_x(!m.ntc_ok, self.ntc_bad_ms);
         b.ot_ms = deb_x(m.ntc_ok && m.t_dc as i32 > c.t_max_dc as i32 + OT_MARGIN_DC as i32, self.ot_ms);
-        b.pulse_ms = deb_x(pulse, self.pulse_ms);
+        b.pulse_ms = deb_held_x(chk, pulse, self.pulse_ms);
+        b.probe_ms = deb_x(pd > 0, self.probe_ms);
+        b.probe_fails = if !chk {
+            self.probe_fails
+        } else if m.adc_ok && m.i_ma >= I_OPEN_MA {
+            if self.probe_fails >= PROBE_LATCH { PROBE_LATCH } else { self.probe_fails + 1 }
+        } else {
+            0
+        };
         b.stopped = (cmd.stop && a.absent_ms < REMOVAL_MS) || (a.stopped && !cmd.start);
         if topup {
             b.in_session = false;
@@ -369,7 +413,7 @@ impl Kernel {
             Some(Fault::GateReadback)
         } else if b.leak_ms >= LEAK_LATCH_MS {
             Some(Fault::FetStuck)
-        } else if b.adc_bad_ms >= ADC_LATCH_MS {
+        } else if b.adc_bad_ms >= ADC_LATCH_MS || b.probe_fails >= PROBE_LATCH {
             Some(Fault::SenseChain)
         } else if b.ov_ms >= OV_LATCH_MS {
             Some(Fault::OverVoltage)
@@ -445,19 +489,41 @@ impl Kernel {
             return 0;
         }
         let pd = s.prev_duty as u32;
+        let base = if s.probe_duty > s.prev_duty { s.probe_duty as u32 } else { pd };
         let mut d = want as u32;
         if d > DUTY_MAX as u32 {
             d = DUTY_MAX as u32;
         }
-        if d > pd + MAX_UP as u32 {
-            d = pd + MAX_UP as u32;
+        if d > base + MAX_UP as u32 {
+            d = base + MAX_UP as u32;
         }
-        let it = i_target_x(t, c, m);
-        let vt = v_target_x(t, c, m);
-        if (m.i_ma > it || m.v_mv > vt) && d >= pd {
+        if m.i_ma > i_target_x(t, c, m) && d >= pd {
             d = if pd > 0 { pd - 1 } else { 0 };
         }
+        if m.v_mv > v_target_x(t, c, m) && d >= base {
+            d = if base > 0 { base - 1 } else { 0 };
+        }
+        if pd > 0 && (s.probe_fails > 0 || m.i_ma < s.probe_i) && d > pd {
+            d = pd;
+        }
         d as u16
+    }
+
+    /// The duty a probe interrupts, to resume at in the check cycle
+    fn resume_x(t: &Thr, c: &Config, s: &Kernel, mid: &Kernel, m: &Meas) -> (r: u16)
+        requires
+            cfg_valid(*c),
+            thr_ok(*t, *c),
+        ensures
+            r == resume_duty(*c, *s, *mid, *m),
+    {
+        if s.prev_duty == 0 || !Kernel::may_energize_x(t, c, mid, m) {
+            0
+        } else if m.i_ma > i_target_x(t, c, m) || m.v_mv > v_target_x(t, c, m) {
+            s.prev_duty - 1
+        } else {
+            s.prev_duty
+        }
     }
 
     /// One control cycle.  Returns the duty cycle to apply until the next.
@@ -480,10 +546,31 @@ impl Kernel {
         let mut mid = b;
         mid.fault = fault;
         assert(mid == mid_state(*c, s, *m, cmd));
-        let want = regulator::propose(c, t.pre, t.chg, t.warm_dv, m, s.prev_duty);
-        let duty = Kernel::guard(&t, c, &s, &mid, m, want);
+        // A check cycle resumes the duty the probe interrupted.  The
+        // regulator would see the current measured with the gate off and
+        // start again from far below.
+        let chk = s.prev_duty == 0 && s.probe_ms >= PROBE_PERIOD_MS;
+        let want = if chk {
+            s.probe_duty
+        } else {
+            regulator::propose(c, t.pre, t.chg, t.warm_dv, m, s.prev_duty)
+        };
+        let g = Kernel::guard(&t, c, &s, &mid, m, want);
+        // A probe takes precedence over everything the guard allows
+        let due = mid.probe_ms >= PROBE_PERIOD_MS;
+        let duty = if due { 0 } else { g };
         let mut post = mid;
         post.prev_duty = duty;
+        post.probe_duty = if due { Kernel::resume_x(&t, c, &s, &mid, m) } else { 0 };
+        let capped = s.prev_duty > 0
+            && (s.probe_fails > 0 || m.i_ma < s.probe_i);
+        post.probe_i = if due {
+            m.i_ma
+        } else if (chk || capped) && duty > 0 {
+            s.probe_i
+        } else {
+            0
+        };
         post.in_session = mid.in_session || duty > 0;
         proof {
             // step_ok one conjunct at a time, each in a query of its own:
@@ -509,6 +596,7 @@ impl Kernel {
             assert(req_saf_015(mid)) by {}
             assert(req_flt_002(*c, s, mid, *m)) by {}
             assert(req_flt_003(*c, s, mid, *m)) by {}
+            assert(req_flt_005_probe(mid, duty)) by {}
             assert(req_safe_state(mid, duty)) by {}
             assert(req_bat_002(*c, *m, duty)) by {}
             assert(req_bat_005(mid)) by {}
@@ -546,6 +634,24 @@ impl Kernel {
     pub fn pre_ms(&self) -> u32 { self.pre_ms }
     pub fn full_ms(&self) -> u32 { self.full_ms }
 
+    /// After a power loss: resume a session with the budget it had used
+    /// (FLT-010), as `store::session_resume` computed it from the EEPROM.
+    /// Everything else starts afresh, as after `new`, so the pack is
+    /// validated again before the gate may turn on (SAF-001).  `step` is
+    /// proved for every prior state, so this state needs no invariant.
+    pub fn resume(persisted: Option<Fault>, session_ms: u32, session_mas: u32) -> (k: Kernel)
+        ensures
+            k == Kernel::spec_resume(persisted, session_ms, session_mas),
+    {
+        let mut k = Kernel::new(persisted);
+        k.in_session = true;
+        k.session_ms = session_ms;
+        k.session_mas = session_mas;
+        k.t_ref_dc = i16::MAX;
+        k.t_ref_ms = TREF_MS - CYCLE_MS;
+        k
+    }
+
     /// Service mode (DIA-009): clear a latched fault after repair.  The
     /// pack must then be validated from scratch (SAF-001).
     pub fn service_clear(&mut self)
@@ -554,6 +660,9 @@ impl Kernel {
     {
         self.fault = None;
         self.window_ms = 0;
+        // A failed probe count would latch the sense-chain fault again at
+        // once, before a probe could show the repair
+        self.probe_fails = 0;
     }
 }
 

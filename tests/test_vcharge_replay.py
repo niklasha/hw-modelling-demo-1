@@ -38,6 +38,9 @@ ROOT = Path(__file__).resolve().parents[1]
 PLUGIN_SRC = ROOT / "tools" / "qemu-plugins" / "kcapture.c"
 PLUGIN = ROOT / "build" / "kcapture.so"
 CORE = ROOT / "rust" / "vcharge-core"
+# The QEMU source tree, for the plugin header (a git worktree of this
+# repository has no third_party/: point it at the main checkout's)
+QEMU_SRC = Path(os.environ.get("LICHARGER_QEMU_SRC", ROOT / "third_party" / "qemu"))
 
 
 def _cargo() -> str | None:
@@ -57,7 +60,7 @@ def plugin() -> Path:
         pytest.skip("glib headers missing: cannot build the capture plugin")
     PLUGIN.parent.mkdir(exist_ok=True)
     subprocess.run([cc, "-shared", "-fPIC", "-O2", *glib.stdout.split(),
-                    "-I", str(ROOT / "third_party" / "qemu" / "include" / "plugins"),
+                    "-I", str(QEMU_SRC / "include" / "plugins"),
                     str(PLUGIN_SRC), "-o", str(PLUGIN)], check=True)
     return PLUGIN
 
@@ -210,6 +213,18 @@ def scn_temperature(start):
     set_temp(sim, 60.0)
     sim.expect(r"^fault over-temperature$", 3)
     sim.run_for(1)
+
+
+def scn_power_loss(start):
+    """a reset mid-session: the kernel resumes the saved session (FLT-010)"""
+    sim = start(board={"battery-soc": 0.4})
+    sim.run_for(3)
+    assert status(sim)["state"] == "charging"
+    sim.reset()
+    sim.expect(r"^reset=\d+ config=ok", 2)
+    sim.run_for(3)
+    st = status(sim)
+    assert st["state"] == "charging" and st["session_s"] >= 60, st
 
 
 def scn_ntc_open(start):

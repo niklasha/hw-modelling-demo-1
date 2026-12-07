@@ -136,9 +136,9 @@ trait Fields {
 
 wire_struct!(Kernel {
     prev_duty, window_ms, absent_ms, pre_ms, in_session, session_ms, session_mas, mas_frac,
-    done, full_ms, term_ms, rechg_ms, i_min_cv, rise_ms, t_ref_dc, t_ref_ms, ov_ms, oc_ms,
+    done, full_ms, term_ms, rechg_ms, i_min_cv, rise_ms, on_ms, t_ref_dc, t_ref_ms, ov_ms, oc_ms,
     dead_ms, noi_ms, off_ms, leak_ms, gate_ms, adc_bad_ms, ntc_bad_ms, ot_ms, pulse_ms,
-    stopped, fault,
+    probe_ms, probe_duty, probe_fails, probe_i, stopped, fault,
 });
 
 wire_struct!(Config {

@@ -158,13 +158,19 @@ pub struct EeWriter {
     pos: u8,
     fault: [u8; 3],
     fault_pos: u8,
+    session: [u8; SESSION_REC],
+    session_base: u16,
+    session_pos: u8,
 }
 
 pub const FAULT_IDLE: u8 = 3;
+const SESSION_REC: usize = vcharge_core::store::SESSION_REC;
+const SESSION_IDLE: u8 = SESSION_REC as u8;
 
 impl EeWriter {
     pub const fn new() -> EeWriter {
-        EeWriter { data: [0; 64], base: 0, len: 0, pos: 0, fault: [0; 3], fault_pos: FAULT_IDLE }
+        EeWriter { data: [0; 64], base: 0, len: 0, pos: 0, fault: [0; 3], fault_pos: FAULT_IDLE,
+                   session: [0; SESSION_REC], session_base: 0, session_pos: SESSION_IDLE }
     }
 
     /// A configuration record is still being written
@@ -190,6 +196,15 @@ impl EeWriter {
         self.fault_pos = 0;
     }
 
+    /// Queue a session record (FLT-010); a newer one replaces a pending
+    /// one.  The ring slot differs each time, so an abandoned write only
+    /// tears a record the newest valid one outranks.
+    pub fn queue_session(&mut self, base: u16, rec: [u8; SESSION_REC]) {
+        self.session = rec;
+        self.session_base = base;
+        self.session_pos = 0;
+    }
+
     fn step(&mut self, hal: &Hal) {
         if hal.ee_busy() {
             return;
@@ -205,6 +220,13 @@ impl EeWriter {
             let a = vcharge_core::store::FAULT_REC as u16 + self.fault_pos as u16;
             let v = self.fault[self.fault_pos as usize];
             self.fault_pos += 1;
+            if hal.ee_read(a) != v {
+                hal.ee_write_start(a, v);
+            }
+        } else if self.session_pos < SESSION_IDLE {
+            let a = self.session_base + self.session_pos as u16;
+            let v = self.session[self.session_pos as usize];
+            self.session_pos += 1;
             if hal.ee_read(a) != v {
                 hal.ee_write_start(a, v);
             }

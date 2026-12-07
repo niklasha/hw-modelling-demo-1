@@ -48,6 +48,11 @@ pub struct App {
     pub fault_code: u8,
     /// A long reply being written, and its next line
     pub report: Option<(cli::Report, u8)>,
+    /// The session record last queued, and its sequence number and slot
+    /// in the EEPROM ring (FLT-010)
+    pub session_saved: store::Session,
+    pub session_seq: u16,
+    pub session_slot: usize,
 }
 
 impl App {
@@ -93,6 +98,31 @@ fn load_fault(hal: &Hal) -> Option<vcharge_core::spec::Fault> {
     store::decode_fault([hal.ee_read(a), hal.ee_read(a + 1), hal.ee_read(a + 2)])
 }
 
+/// The newest valid session record: (session, seq, slot)
+fn load_session(hal: &Hal) -> Option<(store::Session, u16, usize)> {
+    store::newest_session(|slot| {
+        let base = store::session_addr(slot);
+        let mut rec = [0u8; store::SESSION_REC];
+        for (i, b) in rec.iter_mut().enumerate() {
+            *b = hal.ee_read((base + i) as u16);
+        }
+        rec
+    })
+}
+
+/// A kernel for the stored state: a session interrupted by a power loss
+/// resumes with its budget plus the worst case that went unsaved (FLT-010)
+fn boot_kernel(cfg: &Option<ValidConfig>, persisted: Option<vcharge_core::spec::Fault>,
+               saved: Option<store::Session>) -> Kernel {
+    match (cfg, saved) {
+        (Some(vc), Some(s)) if s.active => {
+            let r = store::session_resume(&s, store::session_q_step(vc.get()));
+            Kernel::resume(persisted, r.ms, r.mas)
+        }
+        _ => Kernel::new(persisted),
+    }
+}
+
 #[inline(never)]
 fn kstep(k: &mut Kernel, vc: &ValidConfig, m: &Meas, cmd: Cmd) -> u16 {
     k.step(vc, m, cmd)
@@ -118,11 +148,14 @@ fn main() -> ! {
 
     let (cfg, seq, slot) = load_config(&hal);
     let persisted = load_fault(&hal);
+    let session = load_session(&hal);
+    let kernel = boot_kernel(&cfg, persisted, session.map(|(s, _, _)| s));
+    let (session_seq, session_slot) = session.map(|(_, q, k)| (q, k)).unwrap_or((0, 0));
     let mut app = App {
         cfg,
         seq,
         slot,
-        kernel: Kernel::new(persisted),
+        kernel,
         cmd: Cmd { stop: false, start: false },
         stream: false,
         ms: 0,
@@ -131,6 +164,12 @@ fn main() -> ! {
         reset_cause,
         fault_code: persisted.map(store::fault_code).unwrap_or(0),
         report: None,
+        // What the EEPROM holds.  A resumed session is a save step past it,
+        // so its counters, penalty included, are saved in the first cycle;
+        // a stale record is overwritten once the kernel disagrees.
+        session_saved: session.map(|(s, _, _)| s).unwrap_or(store::NO_SESSION),
+        session_seq,
+        session_slot,
     };
 
     io.out.nl().f(f!(VERSION)).f(f!(" on ")).f(f!(HARDWARE)).nl();
@@ -181,6 +220,22 @@ fn main() -> ! {
             io.ee.queue_fault(store::encode_fault(app.kernel.fault()));
             if app.kernel.fault().is_some() {
                 io.out.f(f!("fault ")).f(cli::fault_name(app.kernel.fault())).nl();
+            }
+        }
+
+        // 3b. Keep the session budget across power loss (FLT-010)
+        if let Some(vc) = &app.cfg {
+            let now = store::Session {
+                active: app.kernel.in_session(),
+                ms: app.kernel.session_ms(),
+                mas: app.kernel.session_mas(),
+            };
+            if store::session_save_due(&app.session_saved, &now, store::session_q_step(vc.get())) {
+                app.session_seq = app.session_seq.wrapping_add(1);
+                app.session_slot = (app.session_slot + 1) % store::SESSION_SLOTS;
+                io.ee.queue_session(store::session_addr(app.session_slot) as u16,
+                                    store::encode_session(&now, app.session_seq));
+                app.session_saved = now;
             }
         }
 

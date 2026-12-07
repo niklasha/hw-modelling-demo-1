@@ -23,7 +23,8 @@ import sys
 import pytest
 
 from test_battery import BAT0, check, pack, violations
-from vcharge import FAULTS, FIRMWARE, Profile, image, read_config, read_fault
+from vcharge import (FAULTS, FIRMWARE, SESSION_LAG_MAS, SESSION_LAG_MS, SESSION_SAVE_DIV,
+                     SESSION_SAVE_MS, Profile, image, read_config, read_fault, read_session)
 
 V_LIM = {"nmc": 4.25, "lfp": 3.65}
 # Battery-model checks that do not depend on the cell's size.  The fast
@@ -33,6 +34,10 @@ V_LIM = {"nmc": 4.25, "lfp": 3.65}
 # minimum), so 1 A heats the small cell 90 times as fast.
 SIZE_FREE = {"overvoltage", "overcharge", "charge-temperature", "temperature",
              "thermal-runaway"}
+# While charging, vcharge's current-sense probe turns the gate off for one
+# 10 ms cycle every 410 ms (limits.rs, PROBE_PERIOD_MS).  "The gate went
+# off" means an off-time longer than that.
+PROBE_GAP = 0.05
 
 
 def ntc_ratio(t_c: float) -> float:
@@ -348,13 +353,57 @@ def test_removal_mid_charge(vcharge):
     assert status(sim)["state"] == "charging"
     t_rm = sim.inject(battery="")
     sim.run_for(1)
-    off = sim.gate_off_after(t_rm)
+    off = sim.gate_off_after(t_rm, min_off=PROBE_GAP)
     assert off is not None and off - t_rm <= 0.05
     assert status(sim)["state"] == "no-battery"
     sim.inject(battery=BAT0)
     sim.run_for(3)
     st = status(sim)
     assert st["state"] == "charging" and st["fault"] == "none"
+
+
+def test_session_survives_power_loss(vcharge):
+    """FLT-010: a power loss mid-session resumes the same session with the
+    time and charge it had used, plus at most one save step: never a fresh
+    SAF-009 budget"""
+    prof = Profile()
+    sim = vcharge(prof, board={"battery-soc": 0.4})
+    sim.run_for(30)
+    before = status(sim)
+    assert before["state"] == "charging" and before["session_s"] >= 25, before
+    rec = read_session(sim.eeprom_image())
+    assert rec is not None and rec["active"], rec
+    sim.reset()
+    sim.expect(r"^reset=\d+ config=ok", 2)
+    after = status(sim)
+    step_mah = prof.c_nom * 4680 / SESSION_SAVE_DIV / 3600
+    assert after["session_s"] >= before["session_s"], (before, after)
+    assert after["session_mah"] >= before["session_mah"], (before, after)
+    # The penalty is bounded by one save step and the lag
+    assert after["session_s"] <= rec["ms"] // 1000 + (SESSION_SAVE_MS + SESSION_LAG_MS) // 1000
+    assert after["session_mah"] <= (rec["mas"] + SESSION_LAG_MAS) / 3600 + step_mah
+    # Validated again, then charging resumes inside the same session
+    sim.run_for(3)
+    st = status(sim)
+    assert st["state"] == "charging" and st["session_s"] > after["session_s"], st
+    assert read_session(sim.eeprom_image())["seq"] != rec["seq"]
+
+
+def test_removal_ends_the_saved_session(vcharge):
+    """FLT-010 / BAT-005: after a removal the stored session is closed, so
+    a power loss then does not resume it on the next pack"""
+    sim = vcharge(board={"battery-soc": 0.4})
+    sim.run_for(5)
+    assert read_session(sim.eeprom_image())["active"]
+    sim.inject(battery="")
+    sim.run_for(1)
+    assert not read_session(sim.eeprom_image())["active"]
+    sim.inject(battery=BAT0)
+    sim.reset()
+    sim.expect(r"^reset=\d+ config=ok", 2)
+    assert status(sim)["session_s"] == 0
+    sim.run_for(3)
+    assert status(sim)["state"] == "charging"
 
 
 def test_stop_and_start(vcharge):
@@ -368,7 +417,7 @@ def test_stop_and_start(vcharge):
     t_stop = sim.vtime()
     sim.command("stop", r"^ok stop$")
     sim.run_for(1.5)
-    off = sim.gate_off_after(t_stop)
+    off = sim.gate_off_after(t_stop, min_off=PROBE_GAP)
     assert off is not None and off - t_stop <= 0.1
     assert status(sim)["state"] == "stopped"
     t_start = sim.vtime()
@@ -412,7 +461,7 @@ def test_over_temperature_latches_and_persists(vcharge):
     t_hot = sim.vtime()
     set_temp(sim, 60.0)
     sim.expect(r"^fault over-temperature$", 3)
-    off = sim.gate_off_after(t_hot)
+    off = sim.gate_off_after(t_hot, min_off=PROBE_GAP)
     assert off is not None and off - t_hot <= 1.2
     sim.run_for(0.5)
     assert FAULTS[read_fault(sim.eeprom_image())] == "over-temperature"
@@ -432,7 +481,7 @@ def test_ntc_fault(vcharge, pot, label):
     sim.run_for(3)
     t0 = sim.inject(pot0=pot)
     sim.expect(r"^fault temperature-sensor$", 3)
-    off = sim.gate_off_after(t0)
+    off = sim.gate_off_after(t0, min_off=PROBE_GAP)
     assert off is not None and off - t0 <= 1.2
 
 
@@ -447,7 +496,7 @@ def test_internal_short_stops_charging(vcharge):
     sim.set("internal-short", 0.05, BAT0)
     tripped = follow_ntc(sim, 30, until=lambda: sim.seen(r"^fault (heating-rate|over-temperature)$"))
     assert tripped, sim.output[-400:]
-    off = sim.gate_off_after(t_short)
+    off = sim.gate_off_after(t_short, min_off=PROBE_GAP)
     assert off is not None
     t_trip = sim.get("temperature", BAT0)
     follow_ntc(sim, 2)

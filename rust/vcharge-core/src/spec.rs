@@ -113,6 +113,10 @@ pub struct Kernel {
     /// Lowest CV current this session, and time above 1.2 x it (BAT-010)
     pub(crate) i_min_cv: u16,
     pub(crate) rise_ms: u16,
+    /// Continuous time the gate has been on, held through a probe's check
+    /// cycle: the CV minimum is taken once the regulator has settled, not
+    /// during its ramp-up (BAT-010)
+    pub(crate) on_ms: u16,
     /// Temperature at the start of the current heating-rate window (SAF-012)
     pub(crate) t_ref_dc: i16,
     pub(crate) t_ref_ms: u16,
@@ -128,6 +132,13 @@ pub struct Kernel {
     pub(crate) ntc_bad_ms: u16,
     pub(crate) ot_ms: u16,
     pub(crate) pulse_ms: u16,
+    /// Current-sense probe (FLT-005): continuous gate-on time, the duty a
+    /// probe interrupted (to resume at), failed probes in a row, the
+    /// current measured before the probe (until it reads back)
+    pub(crate) probe_ms: u16,
+    pub(crate) probe_duty: u16,
+    pub(crate) probe_fails: u16,
+    pub(crate) probe_i: u16,
     /// The user stopped the charge (UI-006)
     pub(crate) stopped: bool,
     /// The first fault latched (FLT-008)
@@ -250,6 +261,74 @@ pub open(crate) spec fn deb(cond: bool, ms: u16) -> u16 {
     if cond { tick16(ms) } else { 0 }
 }
 
+/// A debounce timer on a charging condition: held, neither advanced nor
+/// restarted, in a probe check cycle, whose measurement was taken with
+/// the gate off and says nothing about charging
+pub open(crate) spec fn deb_held(hold: bool, cond: bool, ms: u16) -> u16 {
+    if hold { ms } else { deb(cond, ms) }
+}
+
+// ===========================================================================
+// The current-sense probe (SAF-016, FLT-005)
+// ===========================================================================
+//
+// A frozen current input (R5 open: ADC1 holds its last reading) looks
+// plausible: the measured current stays where the regulator wants it.  So
+// after PROBE_PERIOD_MS of continuous gate-on time the gate is off for one
+// cycle (the probe), and the next cycle's measurement, taken with the gate
+// off, must show the current gone (the check).  The check cycle then
+// resumes at the duty the probe interrupted, and the duty may not rise
+// until the current reads back where it was before the probe.
+
+/// A probe is due: the gate has been on PROBE_PERIOD_MS without a break
+pub open(crate) spec fn probe_due(mid: Kernel) -> bool {
+    mid.probe_ms >= PROBE_PERIOD_MS
+}
+
+/// This cycle checks a probe: the previous cycle was one, so `m` was
+/// taken with the gate off after a gate-on cycle
+pub open(crate) spec fn probe_check(s: Kernel) -> bool {
+    s.prev_duty == 0 && s.probe_ms >= PROBE_PERIOD_MS
+}
+
+/// The duty may not rise: after a probe the current has not read back yet
+/// what it read before the probe (`probe_i`), or the last probe failed.
+/// An input that froze while the probe switched the gate (the A1 filter
+/// discharging or charging) holds a reading below the current, and on it
+/// the regulator would raise the duty, and the real current with it,
+/// every cycle until the probes latched the fault.  (Released within
+/// 2 mA, the regulator raised the duty on a reading frozen 2 mA low and
+/// the safety suite saw 0.119 A average in pre-charge at I_pre = 0.1 A.)
+/// A working input reads the current back within a few cycles after the
+/// check: the reading's noise is about 1 mA.  The next probe, failing,
+/// replaces `probe_i` with the frozen reading; the failed count holds
+/// the duty from there.
+pub open(crate) spec fn probe_capped(s: Kernel, m: Meas) -> bool {
+    &&& s.prev_duty > 0
+    &&& (s.probe_fails > 0 || m.i_ma < s.probe_i)
+}
+
+/// The current or the voltage is above its target, where `duty_ok` makes
+/// the duty fall
+pub open(crate) spec fn above_target(c: Config, m: Meas) -> bool {
+    m.i_ma as int > i_target(c, m) || m.v_mv as int > v_target(c, m)
+}
+
+/// The duty to resume at after a probe: the one the probe interrupted, as
+/// the probe cycle's own measurement (taken with the gate on) lets it
+/// stand: none if the gate may not be on, one step lower if the current
+/// or the voltage is above its target.  The check cycle cannot judge it:
+/// its measurement was taken with the gate off.
+pub open(crate) spec fn resume_duty(c: Config, s: Kernel, mid: Kernel, m: Meas) -> u16 {
+    if s.prev_duty == 0 || !may_energize(c, mid, m) {
+        0
+    } else if above_target(c, m) {
+        (s.prev_duty - 1) as u16
+    } else {
+        s.prev_duty
+    }
+}
+
 // ===========================================================================
 // The safety automaton
 // ===========================================================================
@@ -298,8 +377,11 @@ pub open(crate) spec fn t_window_ends(a: Kernel) -> bool {
 /// Stage B: monitors.  `s` is the previous state, `a` its stage-A update.
 pub open(crate) spec fn stage_b(c: Config, s: Kernel, a: Kernel, m: Meas, cmd: Cmd) -> Kernel {
     let pd = s.prev_duty;
-    let cv = in_cv(c, s, m);
-    let term_ms = deb(at_cv(c, a, m) && m.i_ma <= c.i_term_ma, a.term_ms);
+    let chk = probe_check(s);
+    // In a check cycle the gate was off (in_cv needs it on), so the CV
+    // minimum and the rise detector see nothing; stated here as well
+    let cv = !chk && in_cv(c, s, m);
+    let term_ms = deb_held(chk, at_cv(c, a, m) && m.i_ma <= c.i_term_ma, a.term_ms);
     let done = a.done || term_ms >= TERM_MS;
     let full_ms = if a.done { tick(a.full_ms) } else { 0 };
     let rechg_ms = deb(
@@ -310,7 +392,8 @@ pub open(crate) spec fn stage_b(c: Config, s: Kernel, a: Kernel, m: Meas, cmd: C
     let q = a.mas_frac as int + charge_step(s, m);
     let mas = a.session_mas as int + q / 1000;
     let pdc = if pd > DUTY_ONE { DUTY_ONE } else { pd };
-    let i_min_cv = if cv && m.i_ma < a.i_min_cv { m.i_ma } else { a.i_min_cv };
+    let on_ms = deb_held(chk, pd > 0, s.on_ms);
+    let i_min_cv = if cv && on_ms >= CV_SETTLE_MS && m.i_ma < a.i_min_cv { m.i_ma } else { a.i_min_cv };
     let tw = t_window_ends(a);
     let b = Kernel {
         window_ms: deb(in_window(c, m), s.window_ms),
@@ -323,19 +406,21 @@ pub open(crate) spec fn stage_b(c: Config, s: Kernel, a: Kernel, m: Meas, cmd: C
         term_ms,
         rechg_ms,
         i_min_cv,
-        rise_ms: deb(
+        on_ms,
+        rise_ms: deb_held(
+            chk,
             cv && m.i_ma as int > i_min_cv as int + i_min_cv as int / 5 + RISE_MARGIN_MA as int,
             a.rise_ms,
         ),
         t_ref_dc: if !a.in_session || tw { m.t_dc } else { a.t_ref_dc },
         t_ref_ms: if !a.in_session || tw { 0 } else { tick16(a.t_ref_ms) },
-        ov_ms: deb(m.adc_ok && m.v_mv as int > pv_guard(c), s.ov_ms),
-        oc_ms: deb(pd > 0 && m.i_ma as int > i_hard(c, m), s.oc_ms),
+        ov_ms: deb_held(chk, m.adc_ok && m.v_mv as int > pv_guard(c), s.ov_ms),
+        oc_ms: deb_held(chk, pd > 0 && m.i_ma as int > i_hard(c, m), s.oc_ms),
         dead_ms: deb(
             pd == 0 && m.adc_ok && m.v_mv >= V_ABSENT_MV && (m.v_mv as int) < pv_dead(c),
             s.dead_ms,
         ),
-        noi_ms: deb(pd >= DUTY_OC && m.i_ma < I_OPEN_MA && in_window(c, m), s.noi_ms),
+        noi_ms: deb_held(chk, pd >= DUTY_OC && m.i_ma < I_OPEN_MA && in_window(c, m), s.noi_ms),
         off_ms: deb(pd == 0, s.off_ms),
         leak_ms: deb(
             pd == 0 && deb(pd == 0, s.off_ms) >= OFF_SETTLE_MS && m.i_ma > I_LEAK_MA,
@@ -345,11 +430,23 @@ pub open(crate) spec fn stage_b(c: Config, s: Kernel, a: Kernel, m: Meas, cmd: C
         adc_bad_ms: deb(!m.adc_ok, s.adc_bad_ms),
         ntc_bad_ms: deb(!m.ntc_ok, s.ntc_bad_ms),
         ot_ms: deb(m.ntc_ok && m.t_dc as int > c.t_max_dc as int + OT_MARGIN_DC as int, s.ot_ms),
-        pulse_ms: deb(
+        pulse_ms: deb_held(
+            chk,
             pd >= PULSE_MIN_DUTY && c.i_pulse_max_ma > 0
                 && m.i_ma as int * 4 * DUTY_ONE as int > c.i_pulse_max_ma as int * 5 * pdc as int,
             s.pulse_ms,
         ),
+        // Continuous gate-on time: any gate-off cycle restarts it
+        probe_ms: deb(pd > 0, s.probe_ms),
+        // A check that still reads current fails; one that reads none
+        // clears the count.  Not cleared by stage A: a hardware fault.
+        probe_fails: if !chk {
+            s.probe_fails
+        } else if m.adc_ok && m.i_ma >= I_OPEN_MA {
+            if s.probe_fails >= PROBE_LATCH { PROBE_LATCH } else { (s.probe_fails + 1) as u16 }
+        } else {
+            0
+        },
         // A stop applies to the pack present.  With none present it has no
         // effect: a removed pack leaves nothing behind (BAT-005), and the
         // next pack must not inherit a stop issued before it arrived.
@@ -389,7 +486,7 @@ pub open(crate) spec fn detect(c: Config, s: Kernel, a: Kernel, b: Kernel, m: Me
         Some(Fault::GateReadback)
     } else if b.leak_ms >= LEAK_LATCH_MS {
         Some(Fault::FetStuck)
-    } else if b.adc_bad_ms >= ADC_LATCH_MS {
+    } else if b.adc_bad_ms >= ADC_LATCH_MS || b.probe_fails >= PROBE_LATCH {
         Some(Fault::SenseChain)
     } else if b.ov_ms >= OV_LATCH_MS {
         Some(Fault::OverVoltage)
@@ -462,19 +559,49 @@ pub open(crate) spec fn may_energize(c: Config, mid: Kernel, m: Meas) -> bool {
     &&& !((m.v_mv as int) < pv_pre(c) && mid.pre_ms as int >= t_pre_max_ms(c))
 }
 
-/// Constraints on the duty cycle itself: bounded, slew-limited, and
-/// falling whenever the current or the voltage is above its target
-pub open(crate) spec fn duty_ok(c: Config, s: Kernel, m: Meas, duty: u16) -> bool {
-    &&& duty <= DUTY_MAX
-    &&& duty as int <= s.prev_duty as int + MAX_UP as int
-    &&& (m.i_ma as int > i_target(c, m) || m.v_mv as int > v_target(c, m))
-            ==> (duty == 0 || duty < s.prev_duty)
+/// The duty the slew limit and the voltage's falling rule count from: the
+/// previous one, or after a probe the one it interrupted
+pub open(crate) spec fn slew_base(s: Kernel) -> u16 {
+    if s.probe_duty > s.prev_duty { s.probe_duty } else { s.prev_duty }
 }
 
-/// Stage D: record the duty
+/// Constraints on the duty cycle itself: bounded, slew-limited, and
+/// falling whenever the current or the voltage is above its target.  The
+/// voltage rule counts from `slew_base`: in the cycle after a probe the
+/// pack voltage was measured with the gate off, and that reading, noise
+/// on the cell's rest voltage at the end of CV, must lower the duty the
+/// probe interrupted rather than end the charge (with the duty counted
+/// from 0 one such reading in a check cycle cut the CV taper to nothing,
+/// and the pack then sat at no current, where a load pulled it below the
+/// CV band before I_term had held for TERM_MS).  The current rule counts
+/// from the previous duty in every cycle.  After a probe the duty may not
+/// rise until the current reads back (`probe_capped`).
+pub open(crate) spec fn duty_ok(c: Config, s: Kernel, m: Meas, duty: u16) -> bool {
+    &&& duty <= DUTY_MAX
+    &&& duty as int <= slew_base(s) as int + MAX_UP as int
+    &&& m.i_ma as int > i_target(c, m) ==> (duty == 0 || duty < s.prev_duty)
+    &&& m.v_mv as int > v_target(c, m) ==> (duty == 0 || duty < slew_base(s))
+    &&& probe_capped(s, m) ==> duty <= s.prev_duty
+}
+
+/// Stage D: record the duty, and in a probe cycle the duty to resume at
+/// and the current to read back after it (kept through the check cycle
+/// and, while the charge goes on, until the current reads back)
 pub open(crate) spec fn next_state(c: Config, s: Kernel, m: Meas, cmd: Cmd, duty: u16) -> Kernel {
     let mid = mid_state(c, s, m, cmd);
-    Kernel { prev_duty: duty, in_session: mid.in_session || duty > 0, ..mid }
+    Kernel {
+        prev_duty: duty,
+        probe_duty: if probe_due(mid) { resume_duty(c, s, mid, m) } else { 0 },
+        probe_i: if probe_due(mid) {
+            m.i_ma
+        } else if (probe_check(s) || probe_capped(s, m)) && duty > 0 {
+            s.probe_i
+        } else {
+            0
+        },
+        in_session: mid.in_session || duty > 0,
+        ..mid
+    }
 }
 
 // ===========================================================================
@@ -545,12 +672,13 @@ pub open(crate) spec fn req_saf_010(c: Config, m: Meas, duty: u16) -> bool {
     duty > 0 ==> (temp_ok(c, m) && m.adc_ok && m.ntc_ok)
 }
 
-/// SAF-011: half current below t_cool, V_chg - 0.1 V above t_warm
+/// SAF-011: half current below t_cool, V_chg - 0.1 V above t_warm (the
+/// voltage counted from the duty a probe interrupted, as in `duty_ok`)
 pub open(crate) spec fn req_saf_011(c: Config, s: Kernel, m: Meas, duty: u16) -> bool {
     &&& ((m.t_dc < c.t_cool_dc && m.i_ma as int > c.i_chg_ma as int / 2)
             ==> (duty == 0 || duty < s.prev_duty))
     &&& ((m.t_dc > c.t_warm_dc && m.v_mv as int > pv_chg(c) - ncells(c) * WARM_DV_MV_PER_CELL as int)
-            ==> (duty == 0 || duty < s.prev_duty))
+            ==> (duty == 0 || duty < slew_base(s)))
 }
 
 /// SAF-012, SAF-013: thermal faults latch
@@ -582,6 +710,14 @@ pub open(crate) spec fn req_flt_002(c: Config, s: Kernel, mid: Kernel, m: Meas) 
     &&& (mid.leak_ms >= LEAK_LATCH_MS ==> mid.fault is Some)
     &&& (mid.adc_bad_ms >= ADC_LATCH_MS ==> mid.fault is Some)
     &&& (mid.gate_ms >= GATE_LATCH_MS ==> mid.fault is Some)
+}
+
+/// FLT-005, SAF-016: the measured current must follow the gate.  The gate
+/// is off in a cycle a probe is due, and PROBE_LATCH failed probes in a
+/// row (current still measured with the gate off) latch a fault.
+pub open(crate) spec fn req_flt_005_probe(mid: Kernel, duty: u16) -> bool {
+    &&& (probe_due(mid) ==> duty == 0)
+    &&& (mid.probe_fails >= PROBE_LATCH ==> mid.fault is Some)
 }
 
 /// FLT-003, FLT-004, FLT-008: a latched fault stays the primary cause
@@ -651,6 +787,7 @@ pub open(crate) spec fn step_ok(c: Config, s: Kernel, m: Meas, cmd: Cmd, post: K
     &&& req_saf_015(mid)
     &&& req_flt_002(c, s, mid, m)
     &&& req_flt_003(c, s, mid, m)
+    &&& req_flt_005_probe(mid, duty)
     &&& req_safe_state(mid, duty)
     &&& req_bat_002(c, m, duty)
     &&& req_bat_005(mid)

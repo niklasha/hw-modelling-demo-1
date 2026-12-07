@@ -250,17 +250,28 @@ class LiChargerSim:
         return [(s, e, p) for s, e, p in intervals
                 if s <= until and (e is None or e >= since)]
 
-    def gate_off_after(self, t: float) -> float | None:
+    def gate_off_after(self, t: float, min_off: float = 0.0) -> float | None:
         """Virtual time at which the MOSFET was switched off at or after
-        @t: @t itself if it was already off, None if still driven."""
+        @t: @t itself if it was already off, None if still driven.  With
+        @min_off, only an off-time of at least @min_off s counts, up to
+        now if the gate is still off (vcharge's current-sense probe turns
+        the gate off for one 10 ms cycle while it charges)."""
         hist = self.gate_history()
         before = [duty for ts, duty in hist if ts < t]
-        if not before or before[-1] == 0:
-            return t
+        off = t if not before or before[-1] == 0 else None
         for ts, duty in hist:
-            if ts >= t and duty == 0:
-                return ts
-        return None
+            if ts < t:
+                continue
+            if duty == 0:
+                if off is None:
+                    off = ts
+            elif off is not None:
+                if ts - off >= min_off:
+                    return off
+                off = None
+        if off is not None and self.vtime() - off < min_off:
+            return None
+        return off
 
     def led_segments(self, since: float) -> list[tuple[bool, float]]:
         """Complete LED on/off segments after @since as [(level, ms)]."""

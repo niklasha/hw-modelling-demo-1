@@ -58,7 +58,7 @@ REQUIREMENTS: dict[str, str] = {
     "FLT-009": "After power loss, restart at validation",
     "FLT-010": "Session time and charge kept across power loss (should)",
     "SYS-001": "Pass element off during reset and boot",
-    "CFG-001": "Reject unsafe configuration (e.g. 0 cells, out-of-range or "
+    "CFG-002": "Reject unsafe configuration (e.g. 0 cells, out-of-range or "
                "malformed values, implausible calibration)",
     # Not a firmware requirement: the suite itself
     "META-001": "The oracle catches deliberately unsafe firmware "

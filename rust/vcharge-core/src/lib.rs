@@ -13,11 +13,11 @@
 //! | `kernel` | the safety kernel, to meet `spec::step_ok` every cycle | Verus proof |
 //! | `regulator` | CC/CV duty proposal, untrusted (no overflow, no panic) | Verus proof |
 //! | `led` | indication patterns (UI-001..003) | Verus proof |
-//! | `store` | EEPROM records with CRC-32, two copies (CFG-004, FLT-003) | tests |
+//! | `store` | EEPROM records with CRC-32: configuration in two copies (CFG-004), latched fault (FLT-003), session ring (FLT-010) | tests |
 //! | `params` | named parameters for the command line | tests |
 //!
 //! "Verus proof": checked with Verus 0.2026.11.29 (`make verify` in the
-//! repository root; 140 verified, 0 errors, no `assume` or
+//! repository root; 146 verified, 0 errors, no `assume` or
 //! `external_body`).  Every module is also exercised by the host tests
 //! (`sim_tests`) and, compiled for AVR, by the QEMU tests and the replay
 //! (`replay`).
